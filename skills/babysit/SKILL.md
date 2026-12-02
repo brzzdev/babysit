@@ -59,8 +59,8 @@ A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with t
      with an empty `write_stdin` until it exits. `codex exec` kills it when the turn ends, so keep
      polling within the turn.
 
-   Where the harness offers a tool that waits on a background task, call it on this job before
-   ending your turn, so the host shows the wait as work in progress rather than an idle session.
+   If the harness offers a tool that keeps the session marked as working until a background task
+   finishes, pass it this job's task ID before ending your turn while the job runs.
 
    Add a `--timeout` only when you wait on a condition babysit can't wake on, and recheck that
    condition on every exit.
