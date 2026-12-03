@@ -52,8 +52,9 @@ rather than looking for one.
    (`null` while CI is unsettled), `merge`, and `unresolved_threads`. Each red or amber `colour`,
    `conflicted` `merge`, and nonzero `unresolved_threads` it shows is yours to deal with: none of
    them will wake you.
-3. **Wait.** Start step 2's command as a background job, its `--timeout` set as below or dropped,
-   before you deal with anything step 2 showed, so anything landing meanwhile wakes it. It runs
+3. **Wait.** Start the run as a background job, as step 2's command if you ran it, with the
+   `--timeout` below, before you deal with anything step 2 showed, so anything landing meanwhile
+   wakes it. It runs
    until a wake, `met`, an error, or its `--timeout`; `met` ends an `--until` wait, so go to step 6:
    - **Claude Code**: `run_in_background`, with `--out` naming a file of its own (see
      [Acting on a wake](#acting-on-a-wake)). The harness re-invokes you when it exits and reports
@@ -69,9 +70,9 @@ rather than looking for one.
    task.
 
    **A harness may cap a background job**, stopping it with no envelope. A stopped run saves
-   nothing past its first baselines, and the stop's notice may say not to restart it, so end the
-   run first: give babysit a `--timeout` 5 minutes under the shortest cap below. Where none
-   applies, as on Codex, drop the `--timeout`.
+   nothing past its first baselines, so end the run first: give babysit a `--timeout` 5 minutes
+   under the shortest cap below, in one unit as babysit's durations take it, such as `115m` under
+   2 hours. Where none applies, as on Codex, drop the `--timeout`.
    - **Claude Code** caps it when the Bash tool's description gives a background command a time
      limit, as in unattended sessions (`-p`, the Agent SDK, CI, cloud); terminal, desktop app, and
      VS Code sessions have none
@@ -86,11 +87,12 @@ rather than looking for one.
    When you also wait on a condition babysit can't wake on, give the shorter of that condition's
    `--timeout` and the cap's, since babysit takes one, and recheck the condition on every exit.
 4. **Act on the exit status** and, on a wake, on every event in `events` (both below).
-5. **Run the identical command again.** The baseline carries over, so only what happened since the
-   last wake can wake the next run. A run that timed out under a cap, or that the harness stopped
-   at one, is neither a wake nor a stop: start it again at once, whatever the stop's notice says.
-   Stop when a run wakes on `state.merged` or `state.closed`, or `targets[].state` reads `merged`
-   or `closed`, when the goal you were waiting for is reached, or on an error you can't fix.
+5. **Run the identical command again**, with step 3's Bash `timeout`. The baseline carries over,
+   so only what happened since the last wake can wake the next run. A run that timed out under a
+   cap, or that the harness stopped at one, is neither a wake nor a stop: start it again at once,
+   whatever the stop's notice says. Stop when a run wakes on `state.merged` or `state.closed`, or
+   `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
+   on an error you can't fix.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
    an error, so a resumed loop picks up where it left off:
    ```sh
