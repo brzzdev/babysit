@@ -29,7 +29,10 @@ GitLab issue) or `!<n>` (a GitLab MR). Several targets can share one run.
 
 A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with the
 `channels:history`, `groups:history`, `im:history`, and `mpim:history` scopes, exported as
-`BABYSIT_SLACK_TOKEN`. When it is unset, ask the user for it rather than looking for one.
+`BABYSIT_SLACK_TOKEN`. A shell function wrapping `babysit` may load it as the run starts, so an
+unset variable in your shell proves nothing: add the Slack target, and treat the token as missing
+only when a run ends with `error.kind` `auth` and `error.forge` `slack`. Then ask the user for it
+rather than looking for one.
 
 ## The loop
 
@@ -49,26 +52,42 @@ A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with t
    (`null` while CI is unsettled), `merge`, and `unresolved_threads`. Each red or amber `colour`,
    `conflicted` `merge`, and nonzero `unresolved_threads` it shows is yours to deal with: none of
    them will wake you.
-3. **Wait.** Start the same command without `--timeout` as a background job, before you deal with
-   anything step 2 showed, so anything landing meanwhile wakes it. It runs until a wake, `met`, or
-   an error; `met` ends an `--until` wait, so go to step 6:
+3. **Wait.** Start the same command as a background job, before you deal with anything step 2
+   showed, so anything landing meanwhile wakes it. It runs until a wake, `met`, an error, or its
+   `--timeout`; `met` ends an `--until` wait, so go to step 6:
    - **Claude Code**: `run_in_background`, with `--out` naming a file of its own (see
-     [Acting on a wake](#acting-on-a-wake)). The harness re-invokes you when it exits, however long
-     that takes, and reports babysit's exit status.
+     [Acting on a wake](#acting-on-a-wake)). The harness re-invokes you when it exits and reports
+     babysit's exit status.
    - **Codex**: the command keeps running in its session but nothing re-invokes you, so poll it
-     with an empty `write_stdin` until it exits. `codex exec` kills it when the turn ends, so keep
-     polling within the turn.
+     with an empty `write_stdin` until it exits; each poll returns within
+     `background_terminal_max_timeout`, 5 minutes by default, with the job still running.
+     `codex exec` kills it when the turn ends, so keep polling within the turn.
 
    If you end your turn while the job runs, and the harness offers a tool that keeps the session
-   marked as working until a background task finishes, first pass that tool this job's task ID.
+   marked as working until a background task finishes, first pass that tool this job's task ID,
+   and each later job's in turn, since a restart is a new task.
 
-   Add a `--timeout` only when you wait on a condition babysit can't wake on, and recheck that
-   condition on every exit.
+   **A harness may cap a background job**, stopping it with no envelope. A stopped run saves
+   nothing past its first baselines, and the stop's notice may say not to restart it, so end the
+   run first: give the job the longest background time the harness allows, and babysit a
+   `--timeout` 5 minutes under the shortest cap below. Where none applies, as on Codex, give no `--timeout`.
+   - **Claude Code** caps it in unattended sessions (`-p`, the Agent SDK, CI, cloud) at the Bash
+     `timeout`, whose maximum the Bash tool's description states: 2 hours unless
+     `BASH_MAX_TIMEOUT_MS` raises it. Terminal, desktop app, and VS Code sessions have no cap
+     ([Time limit for background commands](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)).
+   - **T3 Code**, which hosts Claude Code through the Agent SDK, releases a session whose
+     background work has gone 4 hours without provider activity
+     ([`DEFAULT_MAX_IDLE_PIN_MS`](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/orchestration-v2/ProviderSessionManager.ts)).
+     Each restart is activity, so this cap binds only when the Bash maximum is raised past it.
+
+   Waiting on a condition babysit can't wake on needs its own `--timeout`, rechecking that
+   condition on every exit. babysit takes one `--timeout`, so give the shorter of the two.
 4. **Act on the exit status** and, on a wake, on every event in `events` (both below).
 5. **Run the identical command again.** The baseline carries over, so only what happened since the
-   last wake can wake the next run. Stop when a run wakes on `state.merged` or `state.closed`, or
-   `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
-   on an error you can't fix.
+   last wake can wake the next run. A run that timed out under a cap, or that the harness stopped
+   at one, is neither a wake nor a stop: start it again at once, whatever the stop's notice says.
+   Stop when a run wakes on `state.merged` or `state.closed`, or `targets[].state` reads `merged`
+   or `closed`, when the goal you were waiting for is reached, or on an error you can't fix.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
    an error, so a resumed loop picks up where it left off:
    ```sh
@@ -86,7 +105,7 @@ A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with t
 | 0    | `met`       | Every target meets an `--until`. Read `targets[]` for the state that met it, and carry on |
 | 1    | `error`     | Read `error.kind` (below). Exit 1 with `outcome: "woke"` means the save failed after printing: act on the events, and expect them again |
 | 2    | none        | A usage error: no envelope on stdout, the reason on stderr. Fix the command     |
-| 3    | `timed_out` | No wake, and no `--until` met, before `--timeout`: step 2's usual exit, or recheck what the timeout was for, then re-run |
+| 3    | `timed_out` | No wake, and no `--until` met, before `--timeout`: step 2's usual exit, or re-run at once after a cap's timeout, rechecking first any condition the timeout was for |
 
 | `error.kind`       | Do                                                                              |
 | ------------------ | ------------------------------------------------------------------------------- |
