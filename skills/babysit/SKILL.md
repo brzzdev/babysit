@@ -52,9 +52,9 @@ rather than looking for one.
    (`null` while CI is unsettled), `merge`, and `unresolved_threads`. Each red or amber `colour`,
    `conflicted` `merge`, and nonzero `unresolved_threads` it shows is yours to deal with: none of
    them will wake you.
-3. **Wait.** Start the same command as a background job, before you deal with anything step 2
-   showed, so anything landing meanwhile wakes it. It runs until a wake, `met`, an error, or its
-   `--timeout`; `met` ends an `--until` wait, so go to step 6:
+3. **Wait.** Start step 2's command as a background job, its `--timeout` set as below or dropped,
+   before you deal with anything step 2 showed, so anything landing meanwhile wakes it. It runs
+   until a wake, `met`, an error, or its `--timeout`; `met` ends an `--until` wait, so go to step 6:
    - **Claude Code**: `run_in_background`, with `--out` naming a file of its own (see
      [Acting on a wake](#acting-on-a-wake)). The harness re-invokes you when it exits and reports
      babysit's exit status.
@@ -64,24 +64,27 @@ rather than looking for one.
      `codex exec` kills it when the turn ends, so keep polling within the turn.
 
    If you end your turn while the job runs, and the harness offers a tool that keeps the session
-   marked as working until a background task finishes, first pass that tool this job's task ID,
-   and each later job's in turn, since a restart is a new task.
+   marked as working until a background task finishes, such as T3 Code's `t3_background_wait`,
+   first pass that tool this job's task ID, and each later job's in turn, since a restart is a new
+   task.
 
    **A harness may cap a background job**, stopping it with no envelope. A stopped run saves
    nothing past its first baselines, and the stop's notice may say not to restart it, so end the
-   run first: give the job the longest background time the harness allows, and babysit a
-   `--timeout` 5 minutes under the shortest cap below. Where none applies, as on Codex, give no `--timeout`.
-   - **Claude Code** caps it in unattended sessions (`-p`, the Agent SDK, CI, cloud) at the Bash
-     `timeout`, whose maximum the Bash tool's description states: 2 hours unless
-     `BASH_MAX_TIMEOUT_MS` raises it. Terminal, desktop app, and VS Code sessions have no cap
+   run first: give babysit a `--timeout` 5 minutes under the shortest cap below. Where none
+   applies, as on Codex, drop the `--timeout`.
+   - **Claude Code** caps it when the Bash tool's description gives a background command a time
+     limit, as in unattended sessions (`-p`, the Agent SDK, CI, cloud); terminal, desktop app, and
+     VS Code sessions have none
      ([Time limit for background commands](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)).
+     Pass the Bash call's `timeout` at the maximum that description states, 2 hours unless
+     `BASH_MAX_TIMEOUT_MS` raises it: left out, it defaults to 30 minutes.
    - **T3 Code**, which hosts Claude Code through the Agent SDK, releases a session whose
      background work has gone 4 hours without provider activity
      ([`DEFAULT_MAX_IDLE_PIN_MS`](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/orchestration-v2/ProviderSessionManager.ts)).
      Each restart is activity, so this cap binds only when the Bash maximum is raised past it.
 
-   Waiting on a condition babysit can't wake on needs its own `--timeout`, rechecking that
-   condition on every exit. babysit takes one `--timeout`, so give the shorter of the two.
+   When you also wait on a condition babysit can't wake on, give the shorter of that condition's
+   `--timeout` and the cap's, since babysit takes one, and recheck the condition on every exit.
 4. **Act on the exit status** and, on a wake, on every event in `events` (both below).
 5. **Run the identical command again.** The baseline carries over, so only what happened since the
    last wake can wake the next run. A run that timed out under a cap, or that the harness stopped
@@ -105,7 +108,7 @@ rather than looking for one.
 | 0    | `met`       | Every target meets an `--until`. Read `targets[]` for the state that met it, and carry on |
 | 1    | `error`     | Read `error.kind` (below). Exit 1 with `outcome: "woke"` means the save failed after printing: act on the events, and expect them again |
 | 2    | none        | A usage error: no envelope on stdout, the reason on stderr. Fix the command     |
-| 3    | `timed_out` | No wake, and no `--until` met, before `--timeout`: step 2's usual exit, or re-run at once after a cap's timeout, rechecking first any condition the timeout was for |
+| 3    | `timed_out` | No wake, and no `--until` met, before `--timeout`: step 2's usual exit; otherwise recheck any condition the timeout was for, then step 5 |
 
 | `error.kind`       | Do                                                                              |
 | ------------------ | ------------------------------------------------------------------------------- |
