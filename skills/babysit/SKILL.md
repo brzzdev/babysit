@@ -17,7 +17,7 @@ babysit --snapshot <PATH> --brief [--on RULE]... [--ignore RULE]... [--until CON
 
 Pass `--brief`, since bot reviews run to thousands of characters, mostly hidden HTML comments: it
 prints each `body` without HTML comments, its whitespace collapsed, and cut to 200 characters, and
-marks one it changed `"truncated": true`. `body^=` still matches the forge's full text, which stays
+marks one that lost an HTML comment or was cut `"truncated": true`. `body^=` still matches the forge's full text, which stays
 at the event's `url`; read it there when the cut part matters.
 
 A target is a web URL, a Slack thread's permalink (a reply's keeps its `?thread_ts=…&cid=…`), or
@@ -219,7 +219,7 @@ jq '.events[] | {kind, target, url, body, truncated, reply_to, path, line, colou
 
 In the background, the harness's output file mixes the envelope with stderr and its own lines, so
 pass `--out` with a file only this run writes, such as `"$snap.wait.json"`, never the snapshot
-file, and read it with the same `jq`. stdout stays empty, the harness reports the exit status, and
+file, and read it with the `jq` filter above, naming the file in place of `<<<"$out"`. stdout stays empty, the harness reports the exit status, and
 the file holds one whole envelope once the run ends. babysit deletes an earlier run's file once it
 holds the snapshot's lock, so no file means the run ended without an envelope: killed, or failing
 to write it (exit 1). After exit 2, read stderr, not the file.

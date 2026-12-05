@@ -4,8 +4,8 @@
 
 Change [`docs/usage.md`](docs/usage.md), the caller's contract, and
 [`skills/babysit/SKILL.md`](skills/babysit/SKILL.md), its distillation for agents, in the same
-commit as the behaviour they describe. Tests check their help, tables, examples, and links, not
-their prose.
+commit as the behaviour they describe. Tests check their links, their enum tables, and the usage
+reference's help and examples; the rest of their prose is yours to keep true.
 
 ## Style
 
