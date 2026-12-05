@@ -138,7 +138,10 @@ impl Term {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::docs::{USAGE, keys, names, quoted, table};
     use crate::envelope::{ChangeSummary, CiSummary};
 
     fn conditions(given: &[&str]) -> Vec<Condition> {
@@ -249,6 +252,35 @@ mod tests {
         ] {
             let error = parse(given).expect_err(given);
             assert!(error.contains(culprit), "{given}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_usage_reference_lists_every_condition_field_with_its_values() {
+        let rows = table(USAGE, &["Field", "Values"]);
+        let unknown = parse("unknown=1").unwrap_err();
+        let listed: BTreeSet<_> = unknown
+            .split_once("use ")
+            .unwrap()
+            .1
+            .split([',', ' '])
+            .filter(|word| !word.is_empty() && *word != "or")
+            .collect();
+
+        assert_eq!(keys(&rows), listed);
+        for row in rows {
+            let field = row[0].trim_matches('`');
+            let known = match field {
+                "absent_ci" => names(&ABSENT_CI),
+                "colour" => names(&rule::COLOURS),
+                "merge" => names(&MERGES),
+                "state" => names(&STATES),
+                _ => {
+                    assert!(parse(&format!("{field}=0")).is_ok(), "{field}");
+                    continue;
+                }
+            };
+            assert_eq!(quoted(row[1]), known, "{field}");
         }
     }
 }

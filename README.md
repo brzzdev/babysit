@@ -99,7 +99,7 @@ The release's `SHA256SUMS` file holds each archive's checksum.
 
 ### From source
 
-With Rust 1.99 or newer and [`just`](https://github.com/casey/just):
+With Rust 1.100 or newer and [`just`](https://github.com/casey/just):
 
 ```sh
 just install

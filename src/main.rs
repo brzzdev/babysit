@@ -2,6 +2,8 @@ mod cli;
 mod clock;
 mod condition;
 mod diff;
+#[cfg(test)]
+mod docs;
 mod envelope;
 mod exec;
 mod forge;
