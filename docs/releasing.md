@@ -1,13 +1,11 @@
 # Releasing
 
-Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which checks the tag against the
-`Cargo.toml` version, runs the CI gates, builds binaries for macOS and Linux on arm64 and x86-64,
-and publishes a GitHub Release with an archive per target, a `SHA256SUMS` file, and generated notes.
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which builds and publishes the release.
 
 ## Cutting a release
 
-1. On a branch, set `version` in `Cargo.toml` to `X.Y.Z` and run `cargo check`, which updates the
-   `babysit` entry in `Cargo.lock`. The release builds with `--locked`, so commit both files.
+1. On a branch, set `version` in `Cargo.toml` to `X.Y.Z` and run `cargo check` to update
+   `Cargo.lock`.
 2. Open a PR titled `chore: release X.Y.Z` and merge it.
 3. Tag the merge commit on `main` and push the tag:
 

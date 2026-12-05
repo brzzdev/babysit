@@ -23,8 +23,8 @@ install: build-release
 
 # Lint the source code.
 lint:
-  cargo clippy --all-targets -- -D warnings
+  cargo clippy --locked --all-targets -- -D warnings
 
 # Run the test suite.
 test:
-  cargo test
+  cargo test --locked
