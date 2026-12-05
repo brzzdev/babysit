@@ -8,9 +8,9 @@ pub const README: &str = include_str!("../README.md");
 pub const SKILL: &str = include_str!("../skills/babysit/SKILL.md");
 pub const USAGE: &str = include_str!("../docs/usage.md");
 
+const DOC_DIRS: [&str; 2] = ["docs", "skills"];
 const FENCE: &str = "```";
 const REPO_BLOB: &str = "https://github.com/brzzdev/babysit/blob/main/";
-const SKIPPED_DIRS: [&str; 2] = [".git", "target"];
 
 /// The block after `<!-- checked: <name> -->` in the usage reference: a fenced block through its
 /// closing fence, or else everything up to a blank line.
@@ -76,20 +76,26 @@ fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// The Markdown files at the repo root and anywhere under its doc directories, symlinks unfollowed.
 fn markdown_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let mut pending = vec![repo_root().to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    let mut pending: Vec<_> = DOC_DIRS.iter().map(|dir| repo_root().join(dir)).collect();
+    let mut scan = |dir: &Path, pending: &mut Vec<PathBuf>, descend: bool| {
         for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                if !SKIPPED_DIRS.iter().any(|skipped| path.ends_with(skipped)) {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                if descend {
                     pending.push(path);
                 }
             } else if path.extension().is_some_and(|extension| extension == "md") {
                 files.push(path);
             }
         }
+    };
+    scan(repo_root(), &mut pending, false);
+    while let Some(dir) = pending.pop() {
+        scan(&dir, &mut pending, true);
     }
     files
 }
@@ -106,23 +112,28 @@ fn prose(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The anchor GitHub gives each heading of `text`.
+/// The anchor GitHub gives each heading of `text`, numbering a repeated one `-1`, `-2`, and on.
 fn anchors(text: &str) -> BTreeSet<String> {
-    prose(text)
-        .filter_map(|line| line.strip_prefix('#'))
-        .map(|heading| {
-            heading
-                .trim_start_matches('#')
-                .trim()
-                .to_lowercase()
-                .chars()
-                .filter(|char| {
-                    char.is_alphanumeric() || *char == ' ' || *char == '-' || *char == '_'
-                })
-                .map(|char| if char == ' ' { '-' } else { char })
-                .collect()
-        })
-        .collect()
+    let mut anchors = BTreeSet::new();
+    for heading in prose(text).filter_map(|line| line.strip_prefix('#')) {
+        let slug: String = heading
+            .trim_start_matches('#')
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|char| char.is_alphanumeric() || *char == ' ' || *char == '-' || *char == '_')
+            .map(|char| if char == ' ' { '-' } else { char })
+            .collect();
+        let mut anchor = slug.clone();
+        for repeat in 1.. {
+            if !anchors.contains(&anchor) {
+                break;
+            }
+            anchor = format!("{slug}-{repeat}");
+        }
+        anchors.insert(anchor);
+    }
+    anchors
 }
 
 /// The destination of each inline link outside fenced code, title dropped.

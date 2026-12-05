@@ -4,6 +4,14 @@ use crate::rule;
 
 const ABSENT_CI: [(&str, bool); 2] = [("false", false), ("true", true)];
 
+const FIELDS: [&str; 5] = [
+    "absent_ci",
+    "colour",
+    "merge",
+    "state",
+    "unresolved_threads",
+];
+
 const MERGES: [(&str, Merge); 3] = [
     ("behind", Merge::Behind),
     ("clean", Merge::Clean),
@@ -69,9 +77,10 @@ fn term(word: &str) -> Result<(&str, Term), String> {
             Term::UnresolvedThreads(values.map(count).collect::<Result<_, _>>()?)
         }
         _ => {
+            let (last, others) = FIELDS.split_last().expect("FIELDS is not empty");
             return Err(format!(
-                "`{name}` is not a field: use absent_ci, colour, merge, state, or \
-                 unresolved_threads"
+                "`{name}` is not a field: use {}, or {last}",
+                others.join(", ")
             ));
         }
     };
@@ -258,16 +267,8 @@ mod tests {
     #[test]
     fn the_usage_reference_lists_every_condition_field_with_its_values() {
         let rows = table(USAGE, &["Field", "Values"]);
-        let unknown = parse("unknown=1").unwrap_err();
-        let listed: BTreeSet<_> = unknown
-            .split_once("use ")
-            .unwrap()
-            .1
-            .split([',', ' '])
-            .filter(|word| !word.is_empty() && *word != "or")
-            .collect();
 
-        assert_eq!(keys(&rows), listed);
+        assert_eq!(keys(&rows), FIELDS.into_iter().collect::<BTreeSet<_>>());
         for row in rows {
             let field = row[0].trim_matches('`');
             let known = match field {

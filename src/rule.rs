@@ -789,6 +789,13 @@ mod tests {
     }
 
     #[test]
+    fn the_usage_reference_defines_every_ci_colour() {
+        let documented = keys(&table(USAGE, &["Colour", "When"]));
+
+        assert_eq!(documented, names(&COLOURS));
+    }
+
+    #[test]
     fn the_docs_list_every_rule_field_with_its_values() {
         let fields: BTreeSet<_> = KINDS
             .iter()
