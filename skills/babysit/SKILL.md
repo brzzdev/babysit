@@ -15,17 +15,14 @@ when something here doesn't match.
 babysit --snapshot <PATH> --brief [--on RULE]... [--ignore RULE]... [--until CONDITION]... [--out FILE] [--timeout DURATION] TARGET...
 ```
 
-Pass `--brief`: bot reviews and summaries run to thousands of characters, mostly hidden HTML
-comments, and you read the envelope on every wake. It prints each `body` without HTML comments,
-with its whitespace collapsed, and cut to 200 characters ending in `…`. An event whose `body` lost
-an HTML comment or was cut carries `"truncated": true`. `body^=` still matches the full body, so
-write a prefix against the forge's text. The full text stays at the event's `url`; read it when the
-cut part matters.
+Pass `--brief`, since bot reviews run to thousands of characters, mostly hidden HTML comments: it
+prints each `body` without HTML comments, its whitespace collapsed, and cut to 200 characters, and
+marks one it changed `"truncated": true`. `body^=` still matches the forge's full text, which stays
+at the event's `url`; read it there when the cut part matters.
 
-A target is a web URL (`…/pull/<n>`, `…/issues/<n>`, `…/-/merge_requests/<n>`, or a GitLab
-`…/-/jobs/<id>` or `…/-/pipelines/<id>`), a Slack thread's permalink (the parent's, or a
-reply's with its `?thread_ts=…&cid=…`), or inside a checkout `#<n>` (a GitHub PR or issue, a
-GitLab issue) or `!<n>` (a GitLab MR). Several targets can share one run.
+A target is a web URL, a Slack thread's permalink (a reply's keeps its `?thread_ts=…&cid=…`), or
+inside a checkout `#<n>` (a GitHub PR or issue, a GitLab issue) or `!<n>` (a GitLab MR). Several
+targets can share one run.
 
 A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with the
 `channels:history`, `groups:history`, `im:history`, and `mpim:history` scopes, exported as
@@ -221,16 +218,11 @@ jq '.events[] | {kind, target, url, body, truncated, reply_to, path, line, colou
 ```
 
 In the background, the harness's output file mixes the envelope with stderr and its own lines, so
-pass `--out` with a file only this run writes, never the snapshot file. stdout stays empty, the
-harness reports the exit status, and the file holds one whole envelope once the run ends. babysit
-deletes an earlier run's file once it holds the snapshot's lock, so no file means the run ended
-without an envelope: killed, or failing to write it (exit 1). After exit 2, read stderr, not the
-file:
-
-```sh
-babysit --out "$snap.wait.json" …
-jq '.events[] | {kind, target, url, body, truncated, reply_to, path, line, colour, checks, warnings}' "$snap.wait.json"
-```
+pass `--out` with a file only this run writes, such as `"$snap.wait.json"`, never the snapshot
+file, and read it with the same `jq`. stdout stays empty, the harness reports the exit status, and
+the file holds one whole envelope once the run ends. babysit deletes an earlier run's file once it
+holds the snapshot's lock, so no file means the run ended without an envelope: killed, or failing
+to write it (exit 1). After exit 2, read stderr, not the file.
 
 Run the forge commands below from the target's checkout: `{owner}`, `{repo}`, and `:fullpath`
 resolve from the current directory's repo. Elsewhere, take the host from the target's URL: for
