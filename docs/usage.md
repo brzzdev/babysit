@@ -7,26 +7,35 @@ again with the same `--snapshot` and it picks up where the last run ended. Terms
 
 ## Invocation
 
-```sh
-babysit [--on RULE]... [--ignore RULE]... [--until CONDITION]... --snapshot PATH [--out FILE] [--interval DURATION] [--timeout DURATION] [--brief] TARGET...
-babysit forget --snapshot PATH
+<!-- checked: help -->
+```text
+Block until a pull request, merge request, issue, GitLab job or pipeline, or Slack thread does something an agent should act on
+
+Usage: babysit [OPTIONS] --snapshot <PATH> <TARGET>...
+       babysit <COMMAND>
+
+Commands:
+  forget  Delete a snapshot file, keeping its `.lock`, so the next run records a fresh baseline
+
+Arguments:
+  <TARGET>...  The pull requests, merge requests, issues, GitLab jobs and pipelines, and Slack threads to watch, each as its web URL or permalink, or inside a checkout as `#<number>` or GitLab's `!<number>`
+
+Options:
+      --on <RULE>            Wake only on events matching at least one such rule, such as `'thread.* actor=@human'`; repeatable. With none, every event wakes, unless there is an `--until`
+      --ignore <RULE>        Never wake on an event matching this rule, even one an `--on` rule matches; repeatable
+      --until <CONDITION>    End the run once every target's current state meets at least one such condition, such as `'colour=green,red,amber'`, the first poll included; repeatable. With no `--on`, no event wakes the run
+      --snapshot <PATH>      The file that keeps what babysit has seen between runs
+      --out <FILE>           Write the envelope to this file, replaced whole, instead of to stdout
+      --interval <DURATION>  Time between polls of each target, such as `30s`, `10m`, or `1h`; longer than zero [default: 30s]
+      --timeout <DURATION>   Wall-clock cap on the run; `0` polls each target once
+      --brief                Print each body without HTML comments, with its whitespace collapsed, and cut to 200 characters
+  -h, --help                 Print help
+  -V, --version              Print version
 ```
 
-The first form is a run; `forget` deletes a snapshot file (see
-[Forgetting a snapshot file](#forgetting-a-snapshot-file)). The flags below are the run's.
-
-| Flag                   | Default | Meaning                                                                                 |
-| ---------------------- | ------- | --------------------------------------------------------------------------------------- |
-| `--on <RULE>`          | none    | Wake only on events matching at least one such rule; repeatable. Without one, every event wakes, unless there is an `--until`. |
-| `--ignore <RULE>`      | none    | Never wake on an event matching this rule, even one an `--on` rule matches; repeatable  |
-| `--until <CONDITION>`  | none    | End the run once every target meets at least one such condition (see [Conditions](#conditions)); repeatable |
-| `--snapshot <PATH>`    | required | The file that keeps what babysit has seen between runs                                 |
-| `--out <FILE>`         | none    | Write the envelope to `FILE` instead of stdout (see [Output](#output))                  |
-| `--interval <DURATION>` | `30s`  | Time between polls of each target; must be longer than zero                             |
-| `--timeout <DURATION>` | none    | Wall-clock cap on the run; `0` polls each target once                                   |
-| `--brief`              | off     | Print each `body` shortened (see [Events](#events))                                     |
-| `-h`, `--help`         |         | Print help                                                                              |
-| `-V`, `--version`      |         | Print `babysit <version>`                                                               |
+`forget` deletes a snapshot file (see [Forgetting a snapshot file](#forgetting-a-snapshot-file)).
+[Rules](#rules), [Conditions](#conditions), [Events](#events), and [Output](#output) detail the
+run's flags.
 
 A duration is a whole number followed by `s`, `m`, or `h`, such as `45s`, `10m`, or `2h`;
 `--timeout` also takes a bare `0`. A forge that asks for slower polling, through
@@ -322,13 +331,8 @@ once it succeeds, fails, or is cancelled, or for a pipeline is skipped. A skippe
 since a retry upstream can still run it. An issue's or Slack thread's summary has only `target` and
 `state`, and a Slack thread is always `open`.
 
-The examples below come from a live GitHub pull request and issue, recorded in
-`src/github/fixtures/`, and a live GitLab job, recorded in `src/gitlab/fixtures/`. The test
-`the_usage_reference_examples_are_what_babysit_prints` in `src/github.rs` replays the GitHub
-recordings through babysit's polling, diffing, rule matching, and printing, and fails if a block
-marked `checked` here differs from its output or isn't one it checks;
-`the_usage_reference_job_example_is_what_babysit_writes_to_its_out_file` in `src/gitlab.rs` does
-the same for the job, through `--out`. The envelope is assembled in the test as a run assembles it.
+The examples below are babysit's output for a live GitHub pull request and issue and a live GitLab
+job, replayed from recordings by tests.
 
 A wake on a human's line thread. Only matching events print: the review the thread was opened in
 didn't match, so it's left out:
@@ -644,9 +648,8 @@ babysit --snapshot .babysit.json \
 4. It stops when a run wakes on `state.merged` or `state.closed`, or ends in an `error`. Without a
    `state.*` rule, a merge wakes nothing and the run waits until its `--timeout`.
 
-Replayed against the recorded pull request, those rules sort its steps like this, and
-`the_usage_reference_worked_loop_wakes_on_a_human_thread_and_red_ci_alone` checks the Events and
-Wakes columns. A step's events print only where they match, as the first example above shows:
+Replayed against the recorded pull request, those rules sort its steps like this. A step's events
+print only where they match, as the first example above shows:
 
 <!-- checked: worked-loop -->
 | Step | What happened                            | Events                                | Wakes |

@@ -4,6 +4,14 @@ use crate::rule;
 
 const ABSENT_CI: [(&str, bool); 2] = [("false", false), ("true", true)];
 
+const FIELDS: [&str; 5] = [
+    "absent_ci",
+    "colour",
+    "merge",
+    "state",
+    "unresolved_threads",
+];
+
 const MERGES: [(&str, Merge); 3] = [
     ("behind", Merge::Behind),
     ("clean", Merge::Clean),
@@ -69,9 +77,10 @@ fn term(word: &str) -> Result<(&str, Term), String> {
             Term::UnresolvedThreads(values.map(count).collect::<Result<_, _>>()?)
         }
         _ => {
+            let (last, others) = FIELDS.split_last().expect("FIELDS is not empty");
             return Err(format!(
-                "`{name}` is not a field: use absent_ci, colour, merge, state, or \
-                 unresolved_threads"
+                "`{name}` is not a field: use {}, or {last}",
+                others.join(", ")
             ));
         }
     };
@@ -138,7 +147,10 @@ impl Term {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::docs::{USAGE, keys, names, quoted, table};
     use crate::envelope::{ChangeSummary, CiSummary};
 
     fn conditions(given: &[&str]) -> Vec<Condition> {
@@ -249,6 +261,27 @@ mod tests {
         ] {
             let error = parse(given).expect_err(given);
             assert!(error.contains(culprit), "{given}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_usage_reference_lists_every_condition_field_with_its_values() {
+        let rows = table(USAGE, &["Field", "Values"]);
+
+        assert_eq!(keys(&rows), FIELDS.into_iter().collect::<BTreeSet<_>>());
+        for row in rows {
+            let field = row[0].trim_matches('`');
+            let known = match field {
+                "absent_ci" => names(&ABSENT_CI),
+                "colour" => names(&rule::COLOURS),
+                "merge" => names(&MERGES),
+                "state" => names(&STATES),
+                _ => {
+                    assert!(parse(&format!("{field}=0")).is_ok(), "{field}");
+                    continue;
+                }
+            };
+            assert_eq!(quoted(row[1]), known, "{field}");
         }
     }
 }

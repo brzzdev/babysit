@@ -1159,7 +1159,8 @@ mod tests {
 
     use super::*;
     use crate::diff;
-    use crate::envelope::{Envelope, Outcome, Summary, checked_in_usage, json_block};
+    use crate::docs::{checked_in_usage, json_block};
+    use crate::envelope::{Envelope, Outcome, Summary};
     use crate::exec::{self, Output, Script};
     use crate::forge::{Colour, fatal_kind};
     use crate::out_file::OutFile;

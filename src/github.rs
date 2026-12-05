@@ -1180,7 +1180,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::diff;
-    use crate::envelope::{self, Envelope, Outcome, Summary, USAGE, checked_in_usage, json_block};
+    use crate::docs::{README, checked_in_usage, json_block};
+    use crate::envelope::{self, Envelope, Outcome, Summary};
     use crate::exec::{self, Limit, Output, Script};
     use crate::forge::{Colour, Snapshot, fatal_kind};
     use crate::reference;
@@ -2650,23 +2651,6 @@ mod tests {
             ),
         ];
 
-        let marked: Vec<_> = USAGE
-            .split("<!-- checked: ")
-            .skip(1)
-            .map(|rest| rest.split_once(" -->").unwrap().0)
-            .collect();
-        assert_eq!(
-            marked,
-            [
-                "woke-thread",
-                "woke-red",
-                "timed-out",
-                "met",
-                "met-job",
-                "error",
-                "worked-loop"
-            ],
-        );
         for (name, envelope) in examples {
             assert_eq!(checked_in_usage(name), printed(&envelope), "{name}");
         }
@@ -2674,7 +2658,7 @@ mod tests {
 
     #[test]
     fn the_readme_wake_is_the_usage_reference_wake() {
-        assert!(include_str!("../README.md").contains(checked_in_usage("woke-thread")));
+        assert!(README.contains(checked_in_usage("woke-thread")));
     }
 
     #[test]

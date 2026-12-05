@@ -214,29 +214,13 @@ impl Summary {
 }
 
 #[cfg(test)]
-pub const USAGE: &str = include_str!("../docs/usage.md");
-
-/// The block after `<!-- checked: <name> -->` in the usage reference, up to a blank line.
-#[cfg(test)]
-pub fn checked_in_usage(name: &str) -> &'static str {
-    let marker = format!("<!-- checked: {name} -->\n");
-    let (_, block) = USAGE.split_once(&marker).expect(name);
-    block.split("\n\n").next().unwrap()
-}
-
-/// `written` as the usage reference shows an envelope.
-#[cfg(test)]
-pub fn json_block(written: &[u8]) -> String {
-    format!("```json\n{}```", String::from_utf8_lossy(written))
-}
-
-#[cfg(test)]
 mod tests {
     use std::time::UNIX_EPOCH;
 
     use serde_json::json;
 
     use super::*;
+    use crate::docs::{SKILL, USAGE, keys, table};
     use crate::forge::{Poll, Reported, TargetKind, poll};
 
     fn pull_request() -> Target {
@@ -358,5 +342,69 @@ mod tests {
             serde_json::to_value(summary).unwrap(),
             json!({ "target": "https://github.com/o/r/issues/1", "state": "open" }),
         );
+    }
+
+    fn serialised(value: impl Serialize) -> String {
+        serde_json::to_value(value)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn the_docs_list_every_error_kind() {
+        let every = [
+            ErrorKind::Auth,
+            ErrorKind::CliMissing,
+            ErrorKind::ConditionUnfit,
+            ErrorKind::LockHeld,
+            ErrorKind::PollFailed,
+            ErrorKind::SnapshotIo,
+            ErrorKind::TargetNotFound,
+        ];
+        // Stops compiling when a kind is added without listing it above.
+        for kind in every {
+            match kind {
+                ErrorKind::Auth
+                | ErrorKind::CliMissing
+                | ErrorKind::ConditionUnfit
+                | ErrorKind::LockHeld
+                | ErrorKind::PollFailed
+                | ErrorKind::SnapshotIo
+                | ErrorKind::TargetNotFound => {}
+            }
+        }
+        let every: Vec<_> = every.into_iter().map(serialised).collect();
+
+        for (doc, header) in [
+            (SKILL, ["`error.kind`", "Do"]),
+            (USAGE, ["`kind`", "Cause"]),
+        ] {
+            let documented: Vec<_> = keys(&table(doc, &header)).into_iter().collect();
+            assert_eq!(documented, every, "{header:?}");
+        }
+    }
+
+    #[test]
+    fn the_docs_give_each_outcome_its_exit_code() {
+        for (doc, header) in [(SKILL, "`outcome`"), (USAGE, "Outcome")] {
+            let rows = table(doc, &["Exit", header]);
+            for outcome in [
+                Outcome::Error,
+                Outcome::Met,
+                Outcome::TimedOut,
+                Outcome::Woke,
+            ] {
+                let code = Envelope::ended(outcome).exit_code().to_string();
+                let name = format!("`{}`", serialised(outcome));
+                let documented: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row[1] == name)
+                    .map(|row| row[0])
+                    .collect();
+                assert_eq!(documented, [code.as_str()], "{header} {name}");
+            }
+        }
     }
 }

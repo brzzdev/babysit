@@ -38,7 +38,7 @@ pub enum Command {
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Wake only on events matching at least one such rule, such as `'thread.* actor=@human'`;
-    /// repeatable
+    /// repeatable. With none, every event wakes, unless there is an `--until`
     #[arg(long, value_name = "RULE", value_parser = rule::parse)]
     pub on: Vec<Rule>,
 
@@ -52,8 +52,9 @@ pub struct Args {
     #[arg(long, value_name = "CONDITION", value_parser = condition::parse)]
     pub until: Vec<Condition>,
 
-    /// The pull requests, merge requests, issues, and Slack threads to watch, each as its web URL
-    /// or permalink, or inside a checkout as `#<number>` or GitLab's `!<number>`
+    /// The pull requests, merge requests, issues, GitLab jobs and pipelines, and Slack threads to
+    /// watch, each as its web URL or permalink, or inside a checkout as `#<number>` or GitLab's
+    /// `!<number>`
     #[arg(value_name = "TARGET", required = true, value_parser = reference::parse_name)]
     pub targets: Vec<Name>,
 
@@ -65,11 +66,11 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub out: Option<PathBuf>,
 
-    /// Time between polls, such as `30s`, `10m` or `1h`
+    /// Time between polls of each target, such as `30s`, `10m`, or `1h`; longer than zero
     #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = parse_interval)]
     pub interval: Duration,
 
-    /// Wall-clock cap on the run; `0` polls once
+    /// Wall-clock cap on the run; `0` polls each target once
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     pub timeout: Option<Duration>,
 
@@ -83,7 +84,7 @@ fn parse_duration(given: &str) -> Result<Duration, String> {
     if given == "0" {
         return Ok(Duration::ZERO);
     }
-    let invalid = || format!("`{given}` is not a whole number of `s`, `m` or `h`");
+    let invalid = || format!("`{given}` is not a whole number of `s`, `m`, or `h`");
     let unit = match given.chars().last() {
         Some('s') => 1,
         Some('m') => 60,
@@ -113,7 +114,10 @@ fn parse_interval(given: &str) -> Result<Duration, String> {
 mod tests {
     use std::path::Path;
 
+    use clap::CommandFactory;
+
     use super::*;
+    use crate::docs::checked_in_usage;
 
     #[test]
     fn parses_whole_durations_in_seconds_minutes_and_hours() {
@@ -139,6 +143,13 @@ mod tests {
             assert!(parse_duration(given).is_err(), "{given}");
         }
         assert!(parse_interval("0s").is_err());
+    }
+
+    #[test]
+    fn the_usage_reference_shows_the_help_babysit_prints() {
+        let help = Cli::command().render_help();
+
+        assert_eq!(checked_in_usage("help"), format!("```text\n{help}```"));
     }
 
     #[test]

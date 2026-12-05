@@ -392,7 +392,10 @@ fn account(event: &Event, field: Field) -> Option<&Account> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::docs::{SKILL, USAGE, keys, names, quoted, table};
     use crate::forge::Position;
 
     fn event(detail: Detail) -> Event {
@@ -776,5 +779,40 @@ mod tests {
         assert!(!woken(&["comment.*"], &["comment.created"], &created()));
         assert!(!woken(&[], &["comment.*"], &created()));
         assert!(woken(&[], &["comment.*"], &resolved()));
+    }
+
+    #[test]
+    fn the_usage_reference_lists_every_event_kind() {
+        let documented = keys(&table(USAGE, &["Kind", "Fields"]));
+
+        assert_eq!(documented, names(&KINDS));
+    }
+
+    #[test]
+    fn the_usage_reference_defines_every_ci_colour() {
+        let documented = keys(&table(USAGE, &["Colour", "When"]));
+
+        assert_eq!(documented, names(&COLOURS));
+    }
+
+    #[test]
+    fn the_docs_list_every_rule_field_with_its_values() {
+        let fields: BTreeSet<_> = KINDS
+            .iter()
+            .flat_map(|(_, fields)| fields.iter().map(|field| field.name()))
+            .collect();
+
+        for doc in [SKILL, USAGE] {
+            let rows = table(doc, &["Field", "Carried by"]);
+            assert_eq!(keys(&rows), fields);
+            for row in rows {
+                let known = match row[0] {
+                    "`colour`" => names(&COLOURS),
+                    "`state`" => names(&STATES),
+                    _ => continue,
+                };
+                assert_eq!(quoted(row[2]), known, "{}", row[0]);
+            }
+        }
     }
 }
