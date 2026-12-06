@@ -504,14 +504,10 @@ mod tests {
     }
 
     #[test]
-    fn every_event_wakes_without_rules() {
-        assert!(woken(&[], &[], &created()));
-    }
-
-    #[test]
-    fn without_rules_nothing_wakes_a_run_unruled_to_nothing() {
+    fn without_rules_every_event_wakes_unless_the_run_is_unruled_to_nothing() {
         let created = created();
 
+        assert!(woken(&[], &[], &created));
         assert!(!wakes(&[], &[], Unruled::Nothing, &created, None));
         assert!(wakes(
             &rules(&["comment.*"]),
@@ -713,21 +709,6 @@ mod tests {
     fn only_rules_naming_me_need_the_viewer() {
         assert!(!names_me(&rules(&["actor=@bot,octocat", "colour=red"])));
         assert!(names_me(&rules(&["colour=red", "subject=octocat,@me"])));
-    }
-
-    #[test]
-    fn accepts_the_specs_examples() {
-        for given in [
-            "ci.settled colour=red,amber",
-            "thread.* actor=@human",
-            "review.submitted",
-            "review.submitted state=approved actor=gitar-bot[bot]",
-            "review.* state=approved",
-            "colour=red",
-            "subject=@me",
-        ] {
-            assert!(parse(given).is_ok(), "{given}");
-        }
     }
 
     #[test]

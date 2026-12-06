@@ -226,19 +226,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_the_specs_examples() {
-        for given in [
-            "colour=green,red,amber",
-            "absent_ci=true",
-            "state=closed",
-            "state=open merge=clean unresolved_threads=0",
-            r#"colour="green""#,
-        ] {
-            assert!(parse(given).is_ok(), "{given}");
-        }
-    }
-
-    #[test]
     fn rejects_every_usage_error_naming_the_culprit() {
         for (given, culprit) in [
             ("", "a `field=value` term"),

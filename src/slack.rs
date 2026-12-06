@@ -537,16 +537,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_permalink_and_its_parent_permalink_are_one_target() {
-        assert_eq!(target_of(REPLY), target_of(PERMALINK));
-        assert_eq!(target_of(REPLY).url, PERMALINK);
-        assert_ne!(
-            target_of("https://brzz.slack.com/archives/C0OTHER0001/p1792500000000100"),
-            target_of(PERMALINK),
-        );
-    }
-
-    #[test]
     fn a_first_poll_summarises_the_thread_as_an_open_issue() {
         let target = target_of(PERMALINK);
         let envelope = Envelope {

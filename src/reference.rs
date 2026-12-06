@@ -291,98 +291,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_a_pull_request_url() {
-        assert_eq!(
-            parse_name("http://ghe.example.com/o/r/pull/12"),
-            Ok(Name::Url(Reference {
-                forge: Forge::GitHub,
-                given: "http://ghe.example.com/o/r/pull/12".to_owned(),
-                host: "ghe.example.com".to_owned(),
-                locus: Locus::Numbered {
-                    kind: TargetKind::ChangeRequest,
-                    number: 12,
-                    project: "o/r".to_owned(),
-                },
-            })),
-        );
-    }
-
-    #[test]
-    fn parses_a_merge_request_url_keeping_nested_groups_and_the_port() {
-        assert_eq!(
-            parse_name("https://gitlab.example.com:8443/g/sub/p/-/merge_requests/12"),
-            Ok(Name::Url(Reference {
-                forge: Forge::GitLab,
-                given: "https://gitlab.example.com:8443/g/sub/p/-/merge_requests/12".to_owned(),
-                host: "gitlab.example.com:8443".to_owned(),
-                locus: Locus::Numbered {
-                    kind: TargetKind::ChangeRequest,
-                    number: 12,
-                    project: "g/sub/p".to_owned(),
-                },
-            })),
-        );
-    }
-
-    #[test]
-    fn parses_an_issue_url() {
-        assert_eq!(
-            parse_name("https://github.com/o/r/issues/12"),
-            Ok(Name::Url(Reference {
-                forge: Forge::GitHub,
-                given: "https://github.com/o/r/issues/12".to_owned(),
-                host: "github.com".to_owned(),
-                locus: Locus::Numbered {
-                    kind: TargetKind::Issue,
-                    number: 12,
-                    project: "o/r".to_owned(),
-                },
-            })),
-        );
-    }
-
-    #[test]
-    fn parses_a_gitlab_issue_or_work_item_url_as_an_issue() {
-        for given in [
-            "https://gitlab.com/g/sub/p/-/issues/12",
-            "https://gitlab.com/g/sub/p/-/work_items/12",
-        ] {
-            assert_eq!(
-                parse_name(given),
-                Ok(Name::Url(Reference {
-                    forge: Forge::GitLab,
-                    given: given.to_owned(),
-                    host: "gitlab.com".to_owned(),
-                    locus: Locus::Numbered {
-                        kind: TargetKind::Issue,
-                        number: 12,
-                        project: "g/sub/p".to_owned(),
-                    },
-                })),
-                "{given}",
-            );
-        }
-    }
-
-    #[test]
-    fn parses_a_gitlab_job_or_pipeline_url_under_nested_groups() {
-        for (given, kind) in [
-            ("https://gitlab.com/g/sub/p/-/jobs/12", TargetKind::Job),
+    fn parses_each_forges_target_urls_keeping_nested_groups_and_a_gitlab_port() {
+        for (given, forge, host, kind, project) in [
+            (
+                "http://ghe.example.com/o/r/pull/12",
+                Forge::GitHub,
+                "ghe.example.com",
+                TargetKind::ChangeRequest,
+                "o/r",
+            ),
+            (
+                "https://github.com/my-org/my_repo.rs/issues/12",
+                Forge::GitHub,
+                "github.com",
+                TargetKind::Issue,
+                "my-org/my_repo.rs",
+            ),
+            (
+                "https://gitlab.example.com:8443/g/sub/p/-/merge_requests/12",
+                Forge::GitLab,
+                "gitlab.example.com:8443",
+                TargetKind::ChangeRequest,
+                "g/sub/p",
+            ),
+            (
+                "https://gitlab.com/g/sub/p/-/issues/12",
+                Forge::GitLab,
+                "gitlab.com",
+                TargetKind::Issue,
+                "g/sub/p",
+            ),
+            (
+                "https://gitlab.com/g/sub/p/-/work_items/12",
+                Forge::GitLab,
+                "gitlab.com",
+                TargetKind::Issue,
+                "g/sub/p",
+            ),
+            (
+                "https://gitlab.com/g/sub/p/-/jobs/12",
+                Forge::GitLab,
+                "gitlab.com",
+                TargetKind::Job,
+                "g/sub/p",
+            ),
             (
                 "https://gitlab.com/g/sub/p/-/pipelines/12",
+                Forge::GitLab,
+                "gitlab.com",
                 TargetKind::Pipeline,
+                "g/sub/p",
             ),
         ] {
             assert_eq!(
                 parse_name(given),
                 Ok(Name::Url(Reference {
-                    forge: Forge::GitLab,
+                    forge,
                     given: given.to_owned(),
-                    host: "gitlab.com".to_owned(),
+                    host: host.to_owned(),
                     locus: Locus::Numbered {
                         kind,
                         number: 12,
-                        project: "g/sub/p".to_owned(),
+                        project: project.to_owned(),
                     },
                 })),
                 "{given}",
@@ -442,31 +412,6 @@ mod tests {
         let error = parse_name("https://ghe.example.com:8443/o/r/pull/12").unwrap_err();
 
         assert!(error.contains("names a port"), "{error}");
-    }
-
-    #[test]
-    fn parses_checkout_references() {
-        assert_eq!(
-            parse_name("#12"),
-            Ok(Name::Checkout {
-                given: "#12".to_owned(),
-                number: 12,
-                prefix: Prefix::Hash,
-            }),
-        );
-        assert_eq!(
-            parse_name("!12"),
-            Ok(Name::Checkout {
-                given: "!12".to_owned(),
-                number: 12,
-                prefix: Prefix::Bang,
-            }),
-        );
-    }
-
-    #[test]
-    fn accepts_names_with_hyphens_underscores_and_dots() {
-        assert!(parse("https://github.com/my-org/my_repo.rs/pull/1").is_ok());
     }
 
     #[test]

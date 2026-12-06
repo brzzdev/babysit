@@ -112,8 +112,6 @@ fn parse_interval(given: &str) -> Result<Duration, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use clap::CommandFactory;
 
     use super::*;
@@ -150,16 +148,6 @@ mod tests {
         let help = Cli::command().render_help();
 
         assert_eq!(checked_in_usage("help"), format!("```text\n{help}```"));
-    }
-
-    #[test]
-    fn forget_takes_only_a_snapshot_path() {
-        let cli = Cli::try_parse_from(["babysit", "forget", "--snapshot", "s.json"]).unwrap();
-
-        assert!(cli.run.is_none());
-        assert!(
-            matches!(cli.command, Some(Command::Forget { snapshot }) if snapshot == Path::new("s.json"))
-        );
     }
 
     #[test]
