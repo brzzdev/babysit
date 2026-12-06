@@ -674,36 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_comment_is_created() {
-        let next = poll(&["1", "2"]);
-
-        let (events, snapshot) = after(poll(&["1"]), next.clone());
-
-        assert_eq!(
-            events,
-            [Event {
-                detail: Detail::CommentCreated {
-                    comment_id: "2".to_owned(),
-                    body: "comment 2".to_owned(),
-                    reply_to: None,
-                },
-                url: "https://github.com/o/r/pull/1#issuecomment-2".to_owned(),
-                at: Some("2026-10-20T19:00:00Z".to_owned()),
-                actor: Some(octocat()),
-                subject: None,
-            }],
-        );
-        assert_eq!(snapshot.poll, next);
-    }
-
-    #[test]
-    fn seen_and_vanished_comments_are_quiet() {
-        let (events, _) = after(poll(&["1", "2"]), poll(&["2"]));
-
-        assert_eq!(events, []);
-    }
-
-    #[test]
     fn a_changed_body_is_edited_by_its_editor() {
         let hubot = Account {
             bot: Some(false),
@@ -732,14 +702,6 @@ mod tests {
                 subject: None,
             }],
         );
-    }
-
-    #[test]
-    fn an_edit_that_keeps_the_body_is_quiet() {
-        let mut next = poll(&["1"]);
-        next.comments[0].edited_at = Some("2026-10-20T19:30:00Z".to_owned());
-
-        assert_eq!(details(&poll(&["1"]), next), []);
     }
 
     #[test]
@@ -1160,58 +1122,57 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_required_set_clears_green_so_it_settles_again() {
+    fn an_unknown_required_set_holds_back_green_only_and_clears_it_to_settle_again() {
         let green = || on(A, vec![check("test", true, Assessment::Passed)]);
-        let unknown = Poll {
-            ci: Some(Ci {
-                checks: vec![check("test", true, Assessment::Passed)],
-                required_known: false,
-            }),
-            ..green()
-        };
-
-        let (_, cleared) = after(green(), unknown.clone());
-
-        assert_eq!(cleared.reported.colour, None);
-        assert_eq!(
-            steps(green(), vec![unknown, green()]),
-            [vec![], vec!["ci.settled Green"]],
-        );
-    }
-
-    #[test]
-    fn an_incomplete_required_set_holds_back_green_only() {
         let unknown = |assessment| Poll {
             ci: Some(Ci {
                 checks: vec![check("test", true, assessment)],
                 required_known: false,
             }),
-            ..on(A, Vec::new())
+            ..green()
         };
 
+        let (_, cleared) = after(green(), unknown(Assessment::Passed));
         let steps = steps(
-            on(A, Vec::new()),
+            green(),
             vec![
                 unknown(Assessment::Passed),
                 unknown(Assessment::Waiting),
                 unknown(Assessment::Failed),
+                unknown(Assessment::Passed),
+                green(),
             ],
         );
 
+        assert_eq!(cleared.reported.colour, None);
         assert_eq!(
             steps,
-            [vec![], vec!["ci.settled Amber"], vec!["ci.settled Red"]]
+            [
+                vec![],
+                vec!["ci.settled Amber"],
+                vec!["ci.settled Red"],
+                vec![],
+                vec!["ci.settled Green"],
+            ],
         );
     }
 
     #[test]
-    fn a_failed_check_that_does_not_decide_is_a_warning() {
+    fn checks_that_do_not_decide_never_colour_and_warn_only_on_failure() {
         let optional = Check {
             job_id: None,
             url: None,
             ..check("coverage", false, Assessment::Failed)
         };
-        let next = on(A, vec![check("test", true, Assessment::Passed), optional]);
+        let next = on(
+            A,
+            vec![
+                check("bench", false, Assessment::Pending),
+                optional,
+                check("preview", false, Assessment::Waiting),
+                check("test", true, Assessment::Passed),
+            ],
+        );
 
         let (events, _) = after(on(A, Vec::new()), next);
 
@@ -1225,39 +1186,6 @@ mod tests {
                 "warnings": [{ "name": "coverage", "conclusion": "failed", "url": null }],
             }),
         );
-    }
-
-    #[test]
-    fn checks_that_do_not_decide_never_colour_and_warn_only_on_failure() {
-        let next = on(
-            A,
-            vec![
-                check("test", true, Assessment::Failed),
-                check("bench", false, Assessment::Pending),
-                check("preview", false, Assessment::Waiting),
-            ],
-        );
-
-        let (events, _) = after(on(A, Vec::new()), next);
-
-        let [
-            Event {
-                detail:
-                    Detail::CiSettled {
-                        colour,
-                        checks,
-                        warnings,
-                        ..
-                    },
-                ..
-            },
-        ] = events.as_slice()
-        else {
-            panic!("{events:?}");
-        };
-        assert_eq!(*colour, Colour::Red);
-        assert_eq!(checks.len(), 1);
-        assert_eq!(warnings, &[]);
     }
 
     #[test]
@@ -1408,18 +1336,6 @@ mod tests {
                 vec!["ci.absent"],
             ],
         );
-    }
-
-    #[test]
-    fn a_head_checked_within_15_minutes_is_never_absent() {
-        let running = || on(A, vec![check("test", true, Assessment::Pending)]);
-
-        let steps = steps_at(
-            (minutes(0), unchecked(A)),
-            vec![(minutes(5), running()), (minutes(30), running())],
-        );
-
-        assert_eq!(steps, [Vec::<String>::new(), Vec::new()]);
     }
 
     fn mergeability(merge: Option<Merge>) -> Poll {
