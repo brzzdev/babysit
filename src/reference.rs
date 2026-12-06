@@ -291,7 +291,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_each_forges_target_urls_keeping_nested_groups_and_a_gitlab_port() {
+    fn parses_each_forges_target_urls_keeping_punctuated_names_nested_groups_and_a_gitlab_port() {
         for (given, forge, host, kind, project) in [
             (
                 "http://ghe.example.com/o/r/pull/12",

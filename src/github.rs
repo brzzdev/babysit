@@ -1945,6 +1945,13 @@ mod tests {
     }
 
     #[test]
+    fn a_call_killed_at_the_deadline_times_out() {
+        let failure = resolve_with(Err(exec::Error::TimedOut(Limit::Deadline))).unwrap_err();
+
+        assert!(matches!(failure, Failure::TimedOut));
+    }
+
+    #[test]
     fn a_missing_gh_is_cli_missing() {
         let failure =
             resolve_with(Err(exec::Error::Io(io::ErrorKind::NotFound.into()))).unwrap_err();

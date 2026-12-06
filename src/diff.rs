@@ -1167,10 +1167,10 @@ mod tests {
         let next = on(
             A,
             vec![
-                check("test", true, Assessment::Passed),
                 check("bench", false, Assessment::Pending),
-                check("preview", false, Assessment::Waiting),
                 optional,
+                check("preview", false, Assessment::Waiting),
+                check("test", true, Assessment::Passed),
             ],
         );
 
