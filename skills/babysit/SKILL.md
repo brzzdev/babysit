@@ -62,9 +62,12 @@ rather than looking for one.
      `codex exec` kills it when the turn ends, so keep polling within the turn.
 
    If you end your turn while the job runs, and the harness offers a tool that keeps the session
-   marked as working until a background task finishes, such as T3 Code's `t3_background_wait`,
-   first pass that tool this job's task ID, and each later job's in turn, since a restart is a new
-   task.
+   marked as working until a background task finishes, such as T3 Code's `t3_background_wait`:
+   when the turn leaves the user something to act on now, such as a mergeable MR, a decision only
+   they can make, or a step only they can take, leave every job unregistered, restarts included,
+   for as long as that holds, since only an idle thread notifies them, and clear one registered
+   earlier by passing its task ID with `waiting: false`. Otherwise pass that tool this job's task
+   ID, and each later job's in turn, since a restart is a new task.
 
    **A harness may cap a background job**, stopping it with no envelope. A stopped run saves
    nothing past its first baselines, so end the run first: give babysit a `--timeout` 5 minutes
@@ -76,10 +79,10 @@ rather than looking for one.
      ([Time limit for background commands](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)).
      Pass the Bash call's `timeout` at the maximum that description states, 2 hours unless
      `BASH_MAX_TIMEOUT_MS` raises it: left out, it defaults to 30 minutes.
-   - **T3 Code**, which hosts Claude Code through the Agent SDK, releases a session whose
-     background work has gone 4 hours without provider activity
-     ([`DEFAULT_MAX_IDLE_PIN_MS`](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/orchestration-v2/ProviderSessionManager.ts)).
-     Each restart is activity, so this cap binds only when the Bash maximum is raised past it.
+   - **T3 Code** hosts Claude Code through the Agent SDK and adds no cap: it keeps a Claude
+     session alive while any job runs, registered or not, since its 4-hour
+     [`DEFAULT_MAX_IDLE_PIN_MS`](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/orchestration-v2/ProviderSessionManager.ts)
+     spares work that ends with the Claude process.
 
    When you also wait on a condition babysit can't wake on, give the shorter of that condition's
    `--timeout` and the cap's, since babysit takes one, and recheck the condition on every exit.
