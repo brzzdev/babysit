@@ -79,10 +79,6 @@ rather than looking for one.
      ([Time limit for background commands](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)).
      Pass the Bash call's `timeout` at the maximum that description states, 2 hours unless
      `BASH_MAX_TIMEOUT_MS` raises it: left out, it defaults to 30 minutes.
-   - **T3 Code** hosts Claude Code through the Agent SDK and adds no cap: it keeps a Claude
-     session alive while any job runs, registered or not, since its 4-hour
-     [`DEFAULT_MAX_IDLE_PIN_MS`](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/orchestration-v2/ProviderSessionManager.ts)
-     spares work that ends with the Claude process.
 
    When you also wait on a condition babysit can't wake on, give the shorter of that condition's
    `--timeout` and the cap's, since babysit takes one, and recheck the condition on every exit.
