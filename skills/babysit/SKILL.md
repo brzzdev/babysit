@@ -67,13 +67,12 @@ rather than looking for one.
    they can make, or a step only they can take, leave every job unregistered, restarts included,
    for as long as that holds, since only an idle thread notifies them, and clear one registered
    earlier by passing its task ID with `waiting: false`. Otherwise register the job with it:
-   - Call it in a later message than the launch, with the task ID the launch's result printed. It
-     takes background command IDs only: a subagent the harness runs keeps the session working on
-     its own.
-   - When it answers that the ID isn't running, read the job's `--out` file. An envelope there
-     means the job has already exited, so act on it as step 4 says. With none yet, the harness
-     hasn't caught up with the launch: call the tool again, and if it refuses a second time, say
-     in your report that the thread may show idle while the job runs.
+   - Call it after the launch's result arrives, with the task ID that result printed. It takes
+     background command IDs only: a subagent keeps the session working on its own.
+   - When it refuses the ID as not running, read the job's `--out` file. An envelope there means
+     the job has already exited, so act on it as step 4 says. With none yet, the harness hasn't
+     caught up with the launch: call the tool again, and if it refuses a second time, tell the
+     user the thread may show idle while the job runs.
 
    **A harness may cap a background job**, stopping it with no envelope. A stopped run saves
    nothing past its first baselines, so end the run first: give babysit a `--timeout` 5 minutes
@@ -91,9 +90,9 @@ rather than looking for one.
 4. **Act on the exit status** and, on a wake, on every event in `events` (both below).
 5. **Run the identical command again**, with step 3's Bash `timeout`, registering it or leaving it
    unregistered as step 3 says, since a restart is a new task. The baseline carries over, so only
-   what happened since the last wake can wake the next run. A run that timed out under a
-   cap, or that the harness stopped at one, is neither a wake nor a stop: start it again at once,
-   whatever the stop's notice says. Stop when a run wakes on `state.merged` or `state.closed`, or
+   what happened since the last wake can wake the next run. A run that timed out under a cap, or
+   that the harness stopped at one, is neither a wake nor a stop: start it again at once, whatever
+   the stop's notice says. Stop when a run wakes on `state.merged` or `state.closed`, or
    `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
    on an error you can't fix.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
