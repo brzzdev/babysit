@@ -64,15 +64,15 @@ rather than looking for one.
    If you end your turn while the job runs, and the harness offers a tool that keeps the session
    marked as working until a background task finishes, such as T3 Code's `t3_background_wait`:
    when the turn leaves the user something to act on now, such as a mergeable MR, a decision only
-   they can make, or a step only they can take, leave every job unregistered, restarts included,
-   for as long as that holds, since only an idle thread notifies them, and clear one registered
-   earlier by passing its task ID with `waiting: false`. Otherwise register the job with it:
+   they can make, or a step only they can take, leave every job unregistered for as long as that
+   holds, since only an idle thread notifies them, and clear one registered earlier by passing its
+   task ID with `waiting: false`. Otherwise register the job with it:
    - Call it after the launch's result arrives, with the task ID that result printed. It takes
      background command IDs only: a subagent keeps the session working on its own.
-   - When it refuses the ID as not running, read the job's `--out` file. An envelope there means
-     the job has already exited, so act on it as step 4 says. With none yet, the harness hasn't
-     caught up with the launch: call the tool again, and if it refuses a second time, tell the
-     user the thread may show idle while the job runs.
+   - When it refuses the ID as not running, call it once more after your next tool call, since the
+     harness can learn of a launch seconds late. A job that has already exited needs no
+     registration: its exit notice re-invokes you for step 4. If the tool refuses a second time,
+     tell the user the thread may show idle until the job exits.
 
    **A harness may cap a background job**, stopping it with no envelope. A stopped run saves
    nothing past its first baselines, so end the run first: give babysit a `--timeout` 5 minutes
