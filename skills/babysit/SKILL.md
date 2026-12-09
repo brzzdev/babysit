@@ -64,10 +64,15 @@ rather than looking for one.
    If you end your turn while the job runs, and the harness offers a tool that keeps the session
    marked as working until a background task finishes, such as T3 Code's `t3_background_wait`:
    when the turn leaves the user something to act on now, such as a mergeable MR, a decision only
-   they can make, or a step only they can take, leave every job unregistered, restarts included,
-   for as long as that holds, since only an idle thread notifies them, and clear one registered
-   earlier by passing its task ID with `waiting: false`. Otherwise pass that tool this job's task
-   ID, and each later job's in turn, since a restart is a new task.
+   they can make, or a step only they can take, leave every job unregistered for as long as that
+   holds, since only an idle thread notifies them, and clear one registered earlier by passing its
+   task ID with `waiting: false`. Otherwise register the job with it:
+   - Call it after the launch's result arrives, with the task ID that result printed. It takes
+     background command IDs only: a subagent keeps the session working on its own.
+   - When it refuses the ID as not running, call it once more after your next tool call, since the
+     harness can learn of a launch seconds late. A job that has already exited needs no
+     registration: its exit notice re-invokes you for step 4. If the tool refuses a second time,
+     tell the user the thread may show idle until the job exits.
 
    **A harness may cap a background job**, stopping it with no envelope. A stopped run saves
    nothing past its first baselines, so end the run first: give babysit a `--timeout` 5 minutes
@@ -83,10 +88,11 @@ rather than looking for one.
    When you also wait on a condition babysit can't wake on, give the shorter of that condition's
    `--timeout` and the cap's, since babysit takes one, and recheck the condition on every exit.
 4. **Act on the exit status** and, on a wake, on every event in `events` (both below).
-5. **Run the identical command again**, with step 3's Bash `timeout`. The baseline carries over,
-   so only what happened since the last wake can wake the next run. A run that timed out under a
-   cap, or that the harness stopped at one, is neither a wake nor a stop: start it again at once,
-   whatever the stop's notice says. Stop when a run wakes on `state.merged` or `state.closed`, or
+5. **Run the identical command again**, with step 3's Bash `timeout`, registering it or leaving it
+   unregistered as step 3 says, since a restart is a new task. The baseline carries over, so only
+   what happened since the last wake can wake the next run. A run that timed out under a cap, or
+   that the harness stopped at one, is neither a wake nor a stop: start it again at once, whatever
+   the stop's notice says. Stop when a run wakes on `state.merged` or `state.closed`, or
    `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
    on an error you can't fix.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
