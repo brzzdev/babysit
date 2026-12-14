@@ -24,12 +24,13 @@ A target is a web URL, a Slack thread's permalink (a reply's keeps its `?thread_
 inside a checkout `#<n>` (a GitHub PR or issue, a GitLab issue) or `!<n>` (a GitLab MR). Several
 targets can share one run.
 
+A Slack permalink watches one thread. If you're waiting for an answer in a DM, tell the user
+to check the DM too. A new top-level message won't wake the watch.
+
 A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with the
 `channels:history`, `groups:history`, `im:history`, and `mpim:history` scopes, exported as
-`BABYSIT_SLACK_TOKEN`. A shell function wrapping `babysit` may load it as the run starts, so an
-unset variable in your shell proves nothing: add the Slack target, and treat the token as missing
-only when a run ends with `error.kind` `auth` and `error.forge` `slack`. Then ask the user for it
-rather than looking for one.
+`BABYSIT_SLACK_TOKEN`. Include the Slack target even if the variable is unset in your shell.
+A shell function wrapping `babysit` may load it as the run starts.
 
 ## The loop
 
@@ -116,13 +117,25 @@ rather than looking for one.
 
 | `error.kind`       | Do                                                                              |
 | ------------------ | ------------------------------------------------------------------------------- |
-| `auth`             | Tell the user: `gh` or `glab` isn't signed in or was refused, both hold a token for the remote's host, or `BABYSIT_SLACK_TOKEN` is unset or refused |
+| `auth`             | If `error.forge` is `slack`, see [Slack authentication](#slack-authentication). Otherwise report the sign-in failure, refusal, or conflicting `gh` and `glab` tokens for the host |
 | `cli_missing`      | Tell the user which of `gh`, `glab`, `git`, or `curl` is missing, or that `curl` is older than 8.3 |
 | `condition_unfit`  | Every condition tests a field the target doesn't carry: `colour` on an issue or Slack thread, or `absent_ci`, `merge`, or `unresolved_threads` on anything but a PR or MR. Fix the command |
 | `lock_held`        | Another run owns this snapshot file. Wait for it, or use another file; the `.lock` file stays, so leave it |
 | `poll_failed`      | The forge failed 10 calls in a row, once under `--timeout 0`, or once on Slack's `invalid_arguments`. Report it before starting another run |
 | `snapshot_io`      | The snapshot file or its directory can't be read or written                     |
 | `target_not_found` | The target is wrong, gone, or not visible to the CLI's account                  |
+
+### Slack authentication
+
+Read `error.message` for the reason.
+
+- `BABYSIT_SLACK_TOKEN is not set` — ask the user to configure the token.
+- `missing_scope` — the token lacks a permission. If you can run `auth.test` with the same token
+  from your environment, compare its `x-oauth-scopes` response header with the four scopes above
+  and name the missing ones. If you can't verify them, ask the user to check all four. Have them
+  add the missing scopes under **OAuth & Permissions → User Token Scopes**, reinstall the app,
+  and update the stored token if it changed.
+- For any other refusal, report Slack's reason to the user.
 
 ## Rules
 
