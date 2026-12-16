@@ -88,6 +88,7 @@ A shell function wrapping `babysit` may load it as the run starts.
 
    When you also wait on a condition babysit can't wake on, give the shorter of that condition's
    `--timeout` and the cap's, since babysit takes one, and recheck the condition on every exit.
+
 4. **Act on the exit status** and, on a wake, on every event in `events` (both below).
 5. **Run the identical command again**, with step 3's Bash `timeout`, registering it or leaving it
    unregistered as step 3 says, since a restart is a new task. The baseline carries over, so only
@@ -107,23 +108,23 @@ A shell function wrapping `babysit` may load it as the run starts.
 
 ## Exit status
 
-| Exit | `outcome`   | Do                                                                              |
-| ---- | ----------- | ------------------------------------------------------------------------------- |
-| 0    | `woke`      | Act on `events`, then re-run                                                    |
-| 0    | `met`       | Every target meets an `--until`. Read `targets[]` for the state that met it, and carry on |
-| 1    | `error`     | Read `error.kind` (below). Exit 1 with `outcome: "woke"` means the save failed after printing: act on the events, and expect them again |
-| 2    | none        | A usage error: no envelope on stdout, the reason on stderr. Fix the command     |
+| Exit | `outcome`   | Do                                                                                                                                       |
+| ---- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | `woke`      | Act on `events`, then re-run                                                                                                             |
+| 0    | `met`       | Every target meets an `--until`. Read `targets[]` for the state that met it, and carry on                                                |
+| 1    | `error`     | Read `error.kind` (below). Exit 1 with `outcome: "woke"` means the save failed after printing: act on the events, and expect them again  |
+| 2    | none        | A usage error: no envelope on stdout, the reason on stderr. Fix the command                                                              |
 | 3    | `timed_out` | No wake, and no `--until` met, before `--timeout`: step 2's usual exit; otherwise recheck any condition the timeout was for, then step 5 |
 
-| `error.kind`       | Do                                                                              |
-| ------------------ | ------------------------------------------------------------------------------- |
-| `auth`             | If `error.forge` is `slack`, see [Slack authentication](#slack-authentication). Otherwise report the sign-in failure, refusal, or conflicting `gh` and `glab` tokens for the host |
-| `cli_missing`      | Tell the user which of `gh`, `glab`, `git`, or `curl` is missing, or that `curl` is older than 8.3 |
+| `error.kind`       | Do                                                                                                                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `auth`             | If `error.forge` is `slack`, see [Slack authentication](#slack-authentication). Otherwise report the sign-in failure, refusal, or conflicting `gh` and `glab` tokens for the host          |
+| `cli_missing`      | Tell the user which of `gh`, `glab`, `git`, or `curl` is missing, or that `curl` is older than 8.3                                                                                         |
 | `condition_unfit`  | Every condition tests a field the target doesn't carry: `colour` on an issue or Slack thread, or `absent_ci`, `merge`, or `unresolved_threads` on anything but a PR or MR. Fix the command |
-| `lock_held`        | Another run owns this snapshot file. Wait for it, or use another file; the `.lock` file stays, so leave it |
-| `poll_failed`      | The forge failed 10 calls in a row, once under `--timeout 0`, or once on Slack's `invalid_arguments`. Report it before starting another run |
-| `snapshot_io`      | The snapshot file or its directory can't be read or written                     |
-| `target_not_found` | The target is wrong, gone, or not visible to the CLI's account                  |
+| `lock_held`        | Another run owns this snapshot file. Wait for it, or use another file; the `.lock` file stays, so leave it                                                                                 |
+| `poll_failed`      | The forge failed 10 calls in a row, once under `--timeout 0`, or once on Slack's `invalid_arguments`. Report it before starting another run                                                |
+| `snapshot_io`      | The snapshot file or its directory can't be read or written                                                                                                                                |
+| `target_not_found` | The target is wrong, gone, or not visible to the CLI's account                                                                                                                             |
 
 ### Slack authentication
 
@@ -145,13 +146,13 @@ and a double-quoted value keeps its spaces and commas, with `\"` and `\\` for a 
 Repeated `--on` rules are ORed, and `--ignore` beats `--on`. With no `--on`, every event wakes,
 including your own pushes.
 
-| Field     | Carried by         | Values                                           |
-| --------- | ------------------ | ------------------------------------------------ |
-| `actor`   | most kinds         | a login (`name[bot]` for a GitHub app), `@bot`, `@human`, `@me` |
+| Field     | Carried by                                                         | Values                                                           |
+| --------- | ------------------------------------------------------------------ | ---------------------------------------------------------------- |
+| `actor`   | most kinds                                                         | a login (`name[bot]` for a GitHub app), `@bot`, `@human`, `@me`  |
 | `body`    | `comment.*`, `review.submitted`, `thread.opened`, `thread.replied` | `body^=<prefix>` only: the body starts with it, case-sensitively |
-| `colour`  | `ci.settled`       | `amber`, `green`, `red`                          |
-| `state`   | `review.submitted` | `approved`, `changes_requested`, `commented`     |
-| `subject` | `review.withdrawn` | an account selector, as for `actor`              |
+| `colour`  | `ci.settled`                                                       | `amber`, `green`, `red`                                          |
+| `state`   | `review.submitted`                                                 | `approved`, `changes_requested`, `commented`                     |
+| `subject` | `review.withdrawn`                                                 | an account selector, as for `actor`                              |
 
 Starting sets:
 
