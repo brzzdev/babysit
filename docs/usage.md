@@ -238,6 +238,9 @@ present.
 | `thread.resolved`   | `thread_id`; `reply_to`                                                                          | `actor` only: the resolver |
 | `thread.unresolved` | `thread_id`; `reply_to`                                                                          | neither                    |
 
+GitLab reports `merge.behind` only when the merge request's `NEED_REBASE` mergeability check fails,
+so never in a project that rebases at merge time.
+
 `reply_to` is what the forge's reply call takes: the first comment's id on GitHub, the discussion
 id on GitLab. A check in `checks` or `warnings` is `name`; `conclusion`, the forge's own word in
 lowercase, except `retargeted`; `url` (nullable); and `job_id` (optional: a GitHub Actions job or a

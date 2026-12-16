@@ -13,6 +13,8 @@ use crate::graphql::{Connection, Nodes, Paged, same_head};
 use crate::reference::{self, Locus, Reference};
 use crate::response::{self, Response};
 
+const CHECK_FAILED: &str = "FAILED";
+const CHECK_NEED_REBASE: &str = "NEED_REBASE";
 const CI_CREATED: &str = "CREATED";
 const CI_MANUAL: &str = "MANUAL";
 const CI_SKIPPED: &str = "SKIPPED";
@@ -935,8 +937,14 @@ struct Standing {
     #[serde(flatten)]
     lifecycle: Lifecycle,
     merge_user: Option<User>,
+    mergeability_checks: Vec<MergeabilityCheck>,
     merged_at: Option<String>,
-    should_be_rebased: bool,
+}
+
+#[derive(Deserialize)]
+struct MergeabilityCheck {
+    identifier: String,
+    status: String,
 }
 
 /// GitLab records when a target closed, but not who closed it or when it reopened.
@@ -1113,14 +1121,22 @@ impl From<User> for Account {
 impl Standing {
     /// `None` while GitLab is still computing it. The detailed status names only the first
     /// failing check, so a conflict or required rebase behind a draft or a missing approval is
-    /// read from its own field.
+    /// read on its own.
     fn merge(&self) -> Option<Merge> {
         match self.detailed_merge_status.as_deref()? {
             "CHECKING" | "PREPARING" | "UNCHECKED" => None,
             _ if self.conflicts => Some(Merge::Conflicted),
-            _ if self.should_be_rebased => Some(Merge::Behind),
+            _ if self.needs_rebase() => Some(Merge::Behind),
             _ => Some(Merge::Clean),
         }
+    }
+
+    /// GitLab's rebase check, unlike `shouldBeRebased`, stands aside where the project rebases
+    /// at merge time.
+    fn needs_rebase(&self) -> bool {
+        self.mergeability_checks
+            .iter()
+            .any(|check| check.identifier == CHECK_NEED_REBASE && check.status == CHECK_FAILED)
     }
 
     fn change(self) -> (Option<String>, Option<Account>) {
@@ -2058,14 +2074,15 @@ mod tests {
         let target = merge_request("546745527");
 
         let merges: Vec<_> = [
-            ("CONFLICT", true, false),
-            ("DRAFT_STATUS", true, false),
-            ("NEED_REBASE", false, true),
-            ("NOT_APPROVED", false, true),
-            ("CHECKING", true, false),
-            ("UNCHECKED", true, false),
-            ("PREPARING", true, false),
-            ("MERGEABLE", false, false),
+            ("CONFLICT", true, "INACTIVE"),
+            ("DRAFT_STATUS", true, "INACTIVE"),
+            ("NEED_REBASE", false, "FAILED"),
+            ("NOT_APPROVED", false, "FAILED"),
+            ("NOT_APPROVED", false, "INACTIVE"),
+            ("CHECKING", true, "INACTIVE"),
+            ("UNCHECKED", true, "INACTIVE"),
+            ("PREPARING", true, "INACTIVE"),
+            ("MERGEABLE", false, "SUCCESS"),
         ]
         .into_iter()
         .map(|(status, conflicts, rebase)| {
@@ -2076,8 +2093,8 @@ mod tests {
                     &format!(r#""conflicts":{conflicts}"#),
                 )
                 .replace(
-                    r#""shouldBeRebased":false"#,
-                    &format!(r#""shouldBeRebased":{rebase}"#),
+                    r#""NEED_REBASE","status":"INACTIVE""#,
+                    &format!(r#""NEED_REBASE","status":"{rebase}""#),
                 );
             poll_one(&target, POLL_QUERY, &stdout).merge
         })
@@ -2090,6 +2107,7 @@ mod tests {
                 Some(Merge::Conflicted),
                 Some(Merge::Behind),
                 Some(Merge::Behind),
+                Some(Merge::Clean),
                 None,
                 None,
                 None,

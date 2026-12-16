@@ -271,5 +271,6 @@ resolve from the current directory's repo. Elsewhere, take the host from the tar
   `gh issue comment <n>`. A Slack event's `reply_to` is the parent's `ts`: reply in the thread
   through `chat.postMessage` with it as `thread_ts`.
 - **`merge.conflicted`** means the head conflicts with its base. **`merge.behind`** means the forge
-  wants the head updated before merging; ask before rebasing for it.
+  wants the head updated before merging; ask before rebasing for it. A GitLab project that rebases
+  at merge time never reports it, since GitLab rebases the head itself.
 - Each event's `url` links it on the web, for the line you report to the user.

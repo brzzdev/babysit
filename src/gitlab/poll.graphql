@@ -27,6 +27,10 @@ query (
     mergeUser {
       ...user
     }
+    mergeabilityChecks {
+      identifier
+      status
+    }
     mergedAt
     pipelines(first: 10, source: "merge_request_event") {
       nodes {
@@ -42,7 +46,6 @@ query (
     }
     projectId
     retargeted
-    shouldBeRebased
     state
     approvedBy(first: 100, after: $approversAfter) @include(if: $approvers) {
       pageInfo {
