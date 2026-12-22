@@ -1115,8 +1115,9 @@ mod tests {
         );
 
         let steps = steps(
-            failing_while_another_runs,
+            failing(),
             vec![
+                failing_while_another_runs,
                 failing(),
                 rerun(),
                 failing(),
@@ -1128,6 +1129,7 @@ mod tests {
         assert_eq!(
             steps,
             [
+                vec![],
                 vec!["ci.finished"],
                 vec![],
                 vec!["ci.settled Red"],
@@ -1203,6 +1205,12 @@ mod tests {
         );
         assert_eq!(printed(5)["checks"], json!([failed("test")]));
         assert_eq!(printed(5)["warnings"], json!([]));
+
+        let from_a_red_baseline = steps(
+            red_with(Pending, Passed),
+            vec![red_with(Passed, Passed), red_with(Passed, Passed)],
+        );
+        assert_eq!(from_a_red_baseline, [vec!["ci.finished"], vec![]]);
     }
 
     #[test]

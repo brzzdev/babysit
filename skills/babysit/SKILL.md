@@ -285,23 +285,17 @@ resolve from the current directory's repo. Elsewhere, take the host from the tar
   A GitHub check with `conclusion` `action_required`, no `job_id`, and a workflow run page
   (`…/actions/runs/<id>`) as its `url` is a held workflow, waiting on a maintainer's approval
   there. Tell the user and leave the approval to them, since it runs code from outside the repo.
-- **To fix every failure in one push** when CI is red, work from a snapshot file that has already
-  seen it red: the one whose run woke on it, or, after an `--until` wait, whose file step 6 forgets,
-  a new one you take stock with as in step 2. Only then ask the forge whether a check is pending:
-  - GitHub: `gh pr checks <n> --json link,name,state`. Pending is a `state` of `IN_PROGRESS`,
-    `PENDING`, `QUEUED`, or `REQUESTED`. Go by `state`, since `gh`'s `pending` bucket also holds
-    checks that `ci.finished` doesn't wait for.
-  - GitLab: `glab ci get --merge-request=<iid> --with-job-details`. Go by the pipeline's `status`,
-    since the job list omits trigger jobs: `failed` or `canceled` means none is pending, and so does
-    `manual` unless a job is `preparing` or `scheduled`.
-
-  If one is, start a run on that file, fix the failures you have meanwhile, and push once
-  `ci.finished` has listed the rest. On a loop's file, run the loop's own command as in step 5,
-  adding `--on 'ci.finished'` if its rules don't cover it; on a new one, pass `--on 'ci.*'` and
-  `--on 'state.*'`. Pass no `--until` on `colour`, which red already meets.
-
-  If none is, push once you've fixed every failure this output shows as well as those babysit
-  listed, since some may have landed after its poll.
+- **To fix every failure in one push**, wait with rules that cover `ci.settled` and `ci.finished`,
+  since an `--until` on `colour` ends at the first failure. After a red `ci.settled`, stay on the
+  same snapshot file: a new one takes red CI that has since finished as its baseline and never
+  wakes. Ask the forge whether a check is still queued or running, with
+  `gh pr checks <n> --json name,state` or the pipeline's `status` in
+  `glab ci get --merge-request=<iid>`. One waiting on someone doesn't count, though `gh`'s `bucket`
+  calls it `pending`.
+  - **If one is**, go on to step 5, fix what you have meanwhile, and push once `ci.finished` lists
+    the rest.
+  - **If none is**, run step 5's command once with `--timeout 0`. It wakes with `ci.finished` if
+    anything finished after `ci.settled`; otherwise `ci.settled` listed every failure.
 - **`ci.absent`** means no check has reported on `head_sha` in the `minutes` since babysit first
   saw it: the repo, or the paths this head changes, may run no CI. Tell the user, and stop
   waiting for green unless they expect CI; if you keep watching, a check that reports later still

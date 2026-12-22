@@ -270,7 +270,7 @@ with no checks never settles, and one whose required checks haven't all reported
 green.
 
 `ci.finished` reports that red CI has run to its end: `ci.settled` reported the head red while
-checks were still pending, and now none is, warnings included. Its `checks` and `warnings` list every
+checks were still pending, and now none is, deciding or not. Its `checks` and `warnings` list every
 failure, so an agent can fix them all in one push. When nothing is pending as CI turns red,
 `ci.settled` already lists everything and no `ci.finished` follows. A first poll that finds CI red
 with a check pending counts that red as reported, so its finish is reported; one that finds red CI
