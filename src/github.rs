@@ -699,6 +699,7 @@ struct CheckSuite {
 
 #[derive(Deserialize)]
 struct WorkflowRun {
+    event: String,
     workflow: DatabaseId,
 }
 
@@ -748,7 +749,7 @@ struct CommentNode {
     author: Option<Author>,
     body: String,
     created_at: String,
-    database_id: u64,
+    full_database_id: String,
     editor: Option<Author>,
     last_edited_at: Option<String>,
     #[serde(default)]
@@ -767,7 +768,7 @@ struct DismissalNode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReviewRef {
-    database_id: u64,
+    full_database_id: String,
     state: ReviewNodeState,
 }
 
@@ -776,7 +777,7 @@ struct ReviewRef {
 struct ReviewNode {
     author: Option<Author>,
     body: String,
-    database_id: u64,
+    full_database_id: String,
     state: ReviewNodeState,
     submitted_at: Option<String>,
     url: String,
@@ -865,11 +866,11 @@ impl From<CommentNode> for Comment {
             body: node.body,
             edited_at: node.last_edited_at,
             editor: node.editor.map(Account::from),
-            id: node.database_id.to_string(),
+            id: node.full_database_id,
             reply_to: None,
             review_id: node
                 .pull_request_review
-                .map(|review| review.database_id.to_string()),
+                .map(|review| review.full_database_id),
             url: node.url,
         }
     }
@@ -888,14 +889,14 @@ fn review(node: ReviewNode, dismissals: &[DismissalNode]) -> Option<Review> {
         dismissal
             .review
             .as_ref()
-            .is_some_and(|review| review.database_id == node.database_id)
+            .is_some_and(|review| review.full_database_id == node.full_database_id)
     });
     Some(Review {
         actor: node.author.map(Account::from),
         at: Some(node.submitted_at?),
         body: node.body,
-        forge_id: Some(node.database_id.to_string()),
-        id: node.database_id.to_string(),
+        forge_id: Some(node.full_database_id.clone()),
+        id: node.full_database_id,
         lapses: false,
         state,
         url: node.url,
@@ -931,6 +932,18 @@ fn thread(node: ThreadFields, comments: Vec<CommentNode>) -> Option<Thread> {
         url: first.url.clone(),
         comments,
     })
+}
+
+impl CheckRunNode {
+    /// What attempts of one check share besides its name: its workflow and the event that
+    /// triggered it, or its app outside Actions.
+    fn source(&self) -> Option<(u64, Option<&str>)> {
+        let suite = self.check_suite.as_ref()?;
+        if let Some(run) = &suite.workflow_run {
+            return Some((run.workflow.database_id, Some(&run.event)));
+        }
+        suite.app.as_ref().map(|app| (app.database_id, None))
+    }
 }
 
 impl ContextNode {
@@ -1009,21 +1022,11 @@ fn ci(
             .iter()
             .all(|requirement| contexts.iter().any(|context| context.meets(requirement)))
     });
-    // Attempts of one check share its name and workflow, or its app outside Actions.
-    let source = |run: &CheckRunNode| {
-        let suite = run.check_suite.as_ref()?;
-        let source = suite
-            .workflow_run
-            .as_ref()
-            .map(|run| &run.workflow)
-            .or(suite.app.as_ref());
-        source.map(|source| source.database_id)
-    };
     let superseded = |run: &CheckRunNode| {
         contexts.iter().any(|other| match other {
             ContextNode::CheckRun(other) => {
                 other.name == run.name
-                    && source(other) == source(run)
+                    && other.source() == run.source()
                     && other.database_id > run.database_id
             }
             ContextNode::StatusContext(_) => false,
@@ -1823,7 +1826,7 @@ mod tests {
                 r#""nodes":[]},"reviews""#,
                 r#""nodes":[{"actor":{"__typename":"User","login":"brzzdev",
                     "id":"MDQ6VXNlcjE1Njg3NDUw"},"createdAt":"2026-10-20T19:30:00Z",
-                    "review":{"databaseId":5590011214,"state":"DISMISSED"}}]},"reviews""#,
+                    "review":{"fullDatabaseId":"5590011214","state":"DISMISSED"}}]},"reviews""#,
             );
 
         let poll = poll_with([first_page(&dismissed)]).unwrap();
@@ -1920,8 +1923,8 @@ mod tests {
                 &format!(r#""id":"{GITAR_ID}"}},"state":"PENDING""#),
             )
             .replace(
-                r#""databaseId":5590011214,"state":"COMMENTED""#,
-                r#""databaseId":5590011214,"state":"PENDING""#,
+                r#""fullDatabaseId":"5590011214","state":"COMMENTED""#,
+                r#""fullDatabaseId":"5590011214","state":"PENDING""#,
             );
 
         let poll = poll_with([first_page(&drafted)]).unwrap();
@@ -2040,20 +2043,24 @@ mod tests {
 
     #[test]
     fn judges_each_check_on_its_latest_attempt_and_decides_on_the_required_ones() {
-        let actions = json!({
-            "app": { "databaseId": ACTIONS_APP_ID },
-            "workflowRun": { "workflow": { "databaseId": 390_459_010 } },
-        });
-        let run = |id: u64, conclusion: Option<&str>, status: &str| {
+        let run = |id: u64, event: &str, conclusion: Option<&str>, status: &str| {
             json!({
-                "__typename": "CheckRun", "checkSuite": actions, "conclusion": conclusion,
+                "__typename": "CheckRun",
+                "checkSuite": {
+                    "app": { "databaseId": ACTIONS_APP_ID },
+                    "workflowRun": {
+                        "event": event, "workflow": { "databaseId": 390_459_010 },
+                    },
+                },
+                "conclusion": conclusion,
                 "databaseId": id, "detailsUrl": format!("https://example.com/job/{id}"),
                 "isRequired": true, "name": "test", "status": status,
             })
         };
         let contexts = json!([
-            run(100, Some("FAILURE"), "COMPLETED"),
-            run(101, None, "IN_PROGRESS"),
+            run(99, "push", Some("FAILURE"), "COMPLETED"),
+            run(100, "pull_request", Some("FAILURE"), "COMPLETED"),
+            run(101, "pull_request", None, "IN_PROGRESS"),
             {
                 "__typename": "CheckRun",
                 "checkSuite": { "app": { "databaseId": CODECOV_APP_ID }, "workflowRun": null },
@@ -2073,6 +2080,14 @@ mod tests {
             ci,
             Some(Ci {
                 checks: vec![
+                    Check {
+                        assessment: Assessment::Failed,
+                        conclusion: "failure".to_owned(),
+                        deciding: true,
+                        job_id: Some("99".to_owned()),
+                        name: "test".to_owned(),
+                        url: Some("https://example.com/job/99".to_owned()),
+                    },
                     Check {
                         assessment: Assessment::Pending,
                         conclusion: "in_progress".to_owned(),
@@ -2413,7 +2428,7 @@ mod tests {
                 "checkSuite": {
                     "app": { "databaseId": ACTIONS_APP_ID },
                     "workflowRun": {
-                        "databaseId": 39_494_970_229_u64,
+                        "databaseId": 39_494_970_229_u64, "event": "pull_request",
                         "workflow": { "databaseId": 391_007_203 },
                     },
                 },

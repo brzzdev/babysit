@@ -108,6 +108,7 @@ query (
                         databaseId
                       }
                       workflowRun {
+                        event
                         workflow {
                           databaseId
                         }
@@ -157,7 +158,7 @@ query (
             }
             createdAt
             review {
-              databaseId
+              fullDatabaseId
               state
             }
           }
@@ -169,7 +170,7 @@ query (
           endCursor
         }
         nodes {
-          databaseId
+          fullDatabaseId
           author {
             ...author
           }

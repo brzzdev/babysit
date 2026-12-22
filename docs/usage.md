@@ -66,7 +66,8 @@ one of two ways:
   GitLab, `#<n>` is an issue and `!<n>` a merge request. babysit picks the project `gh pr view` or
   `glab mr view` would: the default `gh repo set-default` or glab recorded, else the only remote on
   that forge. A host other than github.com or gitlab.com belongs to whichever CLI holds a token for
-  it. Anything ambiguous is a usage error asking for the URL instead.
+  it. babysit doesn't look up SSH host aliases, so pass the URL where the remote uses one. Anything
+  ambiguous is a usage error asking for the URL instead.
 
 Several targets can be watched in one run. A target's identity is the URL its forge reports, which
 the envelope prints as `target`; two names for the same target are watched once. A job's or
@@ -282,6 +283,9 @@ job decides or the pipeline was skipped. A retargeted merge request's one decidi
 `pipeline`, with `conclusion` `retargeted` and the merge request's pipelines page as its `url`. A
 failed check that doesn't decide is a **warning**: `checks` lists the deciding checks that failed or
 wait, and `warnings` the warnings.
+
+On GitHub, a check counts at its latest attempt. A job that one workflow runs for several events,
+such as `push` and `pull_request`, is a separate check for each, as in `gh pr checks`.
 
 A **held workflow** is a GitHub Actions workflow on a pull request's head that waits on a
 maintainer's approval before running any job, as on a fork's pull request. It is a check that
@@ -551,7 +555,8 @@ Every call due in a round is still made, so a wake in the same round wins: the r
 with `error: null`, and the failing target's entry stays unsaved, so the next run meets the error
 again. Each call to a CLI gets 60 seconds. A rate limit isn't a failure: babysit waits for the
 `retry-after` or the quota reset the forge names, or else backs off from 60 seconds, doubling up to
-15 minutes, and notes the wait on stderr. Other hosts keep polling meanwhile.
+15 minutes, and notes the wait on stderr. A `retry-after` of 0 names no wait. Other hosts keep
+polling meanwhile.
 
 With `--timeout`, the run ends `timed_out` once the next call would be due past the deadline, or
 when the deadline kills a call in flight, unless the conditions were met first. `--timeout 0`
