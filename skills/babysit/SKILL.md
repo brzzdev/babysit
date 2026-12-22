@@ -58,11 +58,11 @@ the account you share with the user, which a review loop needs. End the harness'
    `conflicted` `merge`, and nonzero `unresolved_threads` it shows is yours to deal with: none of
    them will wake you.
 3. **Wait.** Start the run as a background job, as step 2's command if you ran it, with the
-   `--timeout` below, before you deal with anything step 2 showed, so anything landing meanwhile
-   wakes it. It runs
-   until a wake, `met`, an error, or its `--timeout`; `met` ends an `--until` wait, so go to step 6:
-   - **Claude Code**: `run_in_background`, with `--out` naming a file of its own (see
-     [Acting on a wake](#acting-on-a-wake)). The harness re-invokes you when it exits and reports
+   `--timeout` below and `--out` naming a file of its own (see
+   [Acting on a wake](#acting-on-a-wake)), before you deal with anything step 2 showed, so anything
+   landing meanwhile wakes it. It runs until a wake, `met`, an error, or its `--timeout`; `met` ends
+   an `--until` wait, so go to step 6:
+   - **Claude Code**: `run_in_background`. The harness re-invokes you when it exits and reports
      babysit's exit status.
    - **Codex**: the command keeps running in its session but nothing re-invokes you, so poll it
      with an empty `write_stdin` until it exits; each poll returns within
@@ -105,15 +105,15 @@ the account you share with the user, which a review loop needs. End the harness'
    `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
    on an error you can't fix.
 
-   **When you resume a loop whose last run never reported its exit**, check that its task still
-   runs, since restarting the harness can end it without waking you. `t3_background_wait` refuses
-   the ID of a task that has ended, and registers one that still runs, so clear that where step 3
-   wants none. If the task is gone:
-   - Stop the process `lsof -t "$snap.lock"` prints, if any, and wait for it to exit: it outlived its
-     task and can't wake you. Leave it if its parent processes lead back to a harness or a terminal,
-     since that is someone's live run, and treat it as `lock_held` below.
-   - Then look for the `--out` file, which a re-run deletes. An envelope there is the lost exit, so
-     go to step 4, unless its `error.kind` is `lock_held`. Otherwise run the identical command again.
+   **When you resume a loop whose last run never reported its exit**, a harness restart may have
+   ended it without waking you. Find it with `lsof -a -c babysit -t "$snap.lock"`, which prints the
+   process holding the snapshot, and follow its parent processes:
+   - **They lead to a harness or a terminal**: the run is live, so leave it.
+   - **They don't**: it outlived its task and can't wake you. Stop it and wait for it to exit.
+
+   Once no process holds the snapshot, look for the `--out` file, which a re-run deletes. An
+   envelope there is the lost exit, so go to step 4, unless its `error.kind` is `lock_held`.
+   Otherwise run the identical command again.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
    an error, so a resumed loop picks up where it left off:
    ```sh
