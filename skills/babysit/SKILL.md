@@ -32,6 +32,13 @@ A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with t
 `BABYSIT_SLACK_TOKEN`. Include the Slack target even if the variable is unset in your shell.
 A shell function wrapping `babysit` may load it as the run starts.
 
+**Give each PR one watcher.** Where the harness has a PR watch of its own, such as T3 Code's
+`watch_pull_request`, use that when the user only wants telling that a PR's CI passed. Use babysit
+for every other wait, even where the harness's instructions send babysitting to its watch: that
+watch can miss comments from the account you share with the user, which a review loop needs. Before
+babysit takes over a PR, end the harness's watch on it, as with `unwatch_pull_request`: with both
+running, one event wakes you twice.
+
 ## The loop
 
 1. **Pick a snapshot file.** It is the loop's memory between runs. Keep it inside the git dir, where
@@ -97,6 +104,11 @@ A shell function wrapping `babysit` may load it as the run starts.
    the stop's notice says. Stop when a run wakes on `state.merged` or `state.closed`, or
    `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
    on an error you can't fix.
+
+   **When you resume a loop whose last run never reported its exit**, check that its task still
+   runs: restarting the harness can end it without waking you. If the harness no longer knows the
+   task, run the identical command again. `lock_held` then means the old process outlived its task
+   and can't wake you: stop that process, and run the command once more.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
    an error, so a resumed loop picks up where it left off:
    ```sh
