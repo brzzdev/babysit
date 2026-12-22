@@ -219,15 +219,17 @@ What bites:
 - **CI settles only when it can.** A head with no checks never settles, and GitHub holds back green
   until every required check has reported, so wait on `ci.*`, whose `ci.absent` covers a head no
   check reports on, or pair `--until 'absent_ci=true'` with the colours.
-- **Red settles on the first failure**, with other checks still pending, and a second check failing
-  wakes nothing. `ci.finished` wakes once none is pending, warnings included, and lists every
-  failure. It never follows a `ci.settled` that turned red with nothing left pending.
+- **Red settles on the first deciding failure**, even with other checks still pending, and a second
+  failure wakes nothing. Once no check is pending, deciding or not, `ci.finished` wakes and lists
+  every failure. If none was pending as CI turned red, `ci.settled` already listed them all and no
+  `ci.finished` follows.
 - **Nothing reports** a conflict clearing, or a job that isn't a deciding check finishing while
-  other jobs decide. A GitLab `when: manual` job outside `rules:` is one: it defaults to
-  `allow_failure: true`, while inside `rules:` it decides and holds CI amber.
+  other jobs decide, unless it was the last check pending on red CI. A GitLab `when: manual` job
+  outside `rules:` is one: it defaults to `allow_failure: true`, while inside `rules:` it decides
+  and holds CI amber.
 - Issues report only `comment.*` and `state.*`; a pipeline only `ci.finished`, `ci.settled`, and
-  `state.*`; a job only `ci.settled` and `state.*`; a Slack thread only `comment.*`, and its `targets[].state` stays `open`, so stop on
-  your goal.
+  `state.*`; a job only `ci.settled` and `state.*`; a Slack thread only `comment.*`, and its
+  `targets[].state` stays `open`, so stop on your goal.
 - **A retried job is a new job**, and its old URL stays failed: watch the URL `glab ci retry`
   prints. A played manual job keeps its URL, but reads amber until played, which meets
   `colour=…amber` on the first poll: start the wait after `glab ci play`. A bridge's own status
@@ -283,11 +285,17 @@ resolve from the current directory's repo. Elsewhere, take the host from the tar
   A GitHub check with `conclusion` `action_required`, no `job_id`, and a workflow run page
   (`…/actions/runs/<id>`) as its `url` is a held workflow, waiting on a maintainer's approval
   there. Tell the user and leave the approval to them, since it runs code from outside the repo.
-- **To fix every failure in one push**, on a red `ci.settled` ask the forge whether a check is still
-  pending: `gh pr checks <n> --json name,bucket`, or `glab ci get
-  --merge-request=<iid> --with-job-details`. If one is, start on the failures you have, and re-run
-  babysit for `ci.finished` before you push. If none is, `ci.settled` listed them all and no
-  `ci.finished` will come.
+- **To fix every failure in one push** when CI is red, ask the forge whether a check is pending:
+  - GitHub: `gh pr checks <n> --json link,name,state`. Pending is a `state` of `IN_PROGRESS`,
+    `PENDING`, `QUEUED`, or `REQUESTED`. Go by `state`, since `gh`'s `pending` bucket also holds
+    checks that `ci.finished` doesn't wait for.
+  - GitLab: `glab ci get --merge-request=<iid> --with-job-details`. Go by the pipeline's `status`,
+    since the job list omits trigger jobs: `failed`, `canceled`, or `manual` means none is pending.
+
+  If one is, start on the failures you have, and before you push, wait for `ci.finished` in a run
+  with `--on 'ci.*'` and no `--until` on `colour`, which red already meets. If none is, push once
+  you've fixed every failure this output shows as well as those babysit listed, since some may have
+  landed after its poll.
 - **`ci.absent`** means no check has reported on `head_sha` in the `minutes` since babysit first
   saw it: the repo, or the paths this head changes, may run no CI. Tell the user, and stop
   waiting for green unless they expect CI; if you keep watching, a check that reports later still
