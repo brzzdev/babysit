@@ -84,8 +84,9 @@ release, or a post-merge pipeline on the default branch.
   GitLab reports for it, which follows its downstream pipeline only under `strategy: depend`.
   A bridge has no log, so `glab ci trace` on its `job_id` finds nothing: watch the downstream
   pipeline itself by its own URL, in whichever project it runs.
-- **Retrying a job in a pipeline** reopens the pipeline, which reports `state.reopened` and
-  settles again.
+- **Retrying a job in a pipeline** reopens the pipeline, which reports `state.reopened`. If another
+  [deciding](#ci-colour) failure keeps CI red throughout, the pipeline reports `ci.finished` once
+  nothing is pending, and no `ci.settled`. Otherwise, a deciding job's retry settles it again.
 - **A pipeline from before GitLab numbered pipelines per project** has no iid, which GitLab's
   GraphQL API needs to find it, so it fails `target_not_found`.
 
