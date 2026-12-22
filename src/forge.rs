@@ -211,6 +211,9 @@ pub struct Reported {
     /// The head `merge` was last known for, which a push leaves behind until the forge recomputes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_head: Option<String>,
+    /// Whether the head's CI was last seen red with a check pending, its finish yet to report.
+    #[serde(default)]
+    pub red_unfinished: bool,
 }
 
 impl Reported {
@@ -219,6 +222,7 @@ impl Reported {
             && self.colour.is_none()
             && self.merge.is_none()
             && self.merge_head.is_none()
+            && !self.red_unfinished
     }
 }
 

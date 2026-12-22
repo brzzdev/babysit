@@ -2697,7 +2697,7 @@ mod tests {
                 let listed: Vec<_> = events
                     .iter()
                     .map(|event| match &event.detail {
-                        diff::Detail::CiSettled { colour, .. } => {
+                        diff::Detail::CiSettled(diff::CiReport { colour, .. }) => {
                             let colour = serde_json::to_value(colour).unwrap();
                             format!("`ci.settled` ({})", colour.as_str().unwrap())
                         }

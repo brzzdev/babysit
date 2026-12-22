@@ -1,4 +1,4 @@
-use crate::diff::{Detail, Event};
+use crate::diff::{CiReport, Detail, Event};
 use crate::forge::{Account, Colour, ReviewState};
 
 pub const COLOURS: [(&str, Colour); 3] = [
@@ -7,8 +7,9 @@ pub const COLOURS: [(&str, Colour); 3] = [
     ("red", Colour::Red),
 ];
 
-const KINDS: [Kind; 16] = [
+const KINDS: [Kind; 17] = [
     ("ci.absent", &[]),
+    ("ci.finished", &[Field::Colour]),
     ("ci.settled", &[Field::Colour]),
     ("comment.created", &[Field::Actor, Field::Body]),
     ("comment.edited", &[Field::Actor, Field::Body]),
@@ -359,9 +360,11 @@ impl Term {
                 .detail
                 .body()
                 .is_some_and(|body| prefixes.iter().any(|prefix| body.starts_with(prefix))),
-            Self::Colours(colours) => {
-                matches!(&event.detail, Detail::CiSettled { colour, .. } if colours.contains(colour))
-            }
+            Self::Colours(colours) => matches!(
+                &event.detail,
+                Detail::CiFinished(CiReport { colour, .. })
+                    | Detail::CiSettled(CiReport { colour, .. }) if colours.contains(colour)
+            ),
             Self::States(states) => matches!(
                 &event.detail,
                 Detail::ReviewSubmitted { state, .. } if states.contains(state)
@@ -423,12 +426,16 @@ mod tests {
     }
 
     fn settled(colour: Colour) -> Event {
-        event(Detail::CiSettled {
+        event(Detail::CiSettled(report(colour)))
+    }
+
+    fn report(colour: Colour) -> CiReport {
+        CiReport {
             colour,
             head_sha: "abc123".to_owned(),
             checks: Vec::new(),
             warnings: Vec::new(),
-        })
+        }
     }
 
     fn rules(given: &[&str]) -> Vec<Rule> {
@@ -448,6 +455,7 @@ mod tests {
                 head_sha: "abc123".to_owned(),
                 minutes: 15,
             },
+            Detail::CiFinished(report(Colour::Red)),
             settled(Colour::Red).detail,
             created().detail,
             Detail::CommentEdited {
@@ -596,13 +604,15 @@ mod tests {
     }
 
     #[test]
-    fn colour_matches_the_settled_colour() {
+    fn colour_matches_the_settled_or_finished_colour() {
         assert!(woken(
             &["ci.settled colour=red,amber"],
             &[],
             &settled(Colour::Amber)
         ));
         assert!(!woken(&["colour=red"], &[], &settled(Colour::Green)));
+        let finished = event(Detail::CiFinished(report(Colour::Red)));
+        assert!(woken(&["ci.finished colour=red"], &[], &finished));
     }
 
     #[test]
