@@ -7,7 +7,6 @@ pub const COLOURS: [(&str, Colour); 3] = [
     ("red", Colour::Red),
 ];
 
-/// Every event kind in v1 with the fields it carries, including kinds no backend reports yet.
 const KINDS: [Kind; 16] = [
     ("ci.absent", &[]),
     ("ci.settled", &[Field::Colour]),
@@ -175,7 +174,7 @@ fn term(word: &str) -> Result<Term, String> {
         "subject" => Field::Subject,
         _ => {
             return Err(format!(
-                "`{name}` is not a field: use actor, body, colour, state or subject"
+                "`{name}` is not a field: use actor, body, colour, state, or subject"
             ));
         }
     };
@@ -257,7 +256,7 @@ fn selector(value: &str) -> Result<Selector, String> {
         "@human" => Ok(Selector::Human),
         "@me" => Ok(Selector::Me),
         _ if value.starts_with('@') => Err(format!(
-            "`{value}` is not a selector: use @bot, @human or @me"
+            "`{value}` is not a selector: use @bot, @human, or @me"
         )),
         _ if value.contains('=') => Err(format!("`{value}` is not a login")),
         _ => Ok(Selector::Login(value.to_owned())),
