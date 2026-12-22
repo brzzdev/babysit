@@ -36,8 +36,9 @@ A shell function wrapping `babysit` may load it as the run starts.
 of its own, such as T3 Code's `watch_pull_request`, use that when the user only wants telling that a
 PR's CI passed and no babysit run watches the PR already. Use babysit for every other wait, even
 where the harness's instructions send babysitting to its watch: that watch can miss comments from
-the account you share with the user, which a review loop needs. When babysit takes a PR over, end the
-harness's watch (`unwatch_pull_request`) after babysit's first poll.
+the account you share with the user, which a review loop needs. When babysit takes a PR over, start its
+run, end the harness's watch (`unwatch_pull_request`), then read the comments already on the PR,
+since they won't wake you.
 
 ## The loop
 
