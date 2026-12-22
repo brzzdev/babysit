@@ -18,11 +18,11 @@ fragment comment on Comment {
   }
   lastEditedAt
   ... on IssueComment {
-    databaseId
+    fullDatabaseId
     url
   }
   ... on PullRequestReviewComment {
-    databaseId
+    fullDatabaseId
     url
   }
 }

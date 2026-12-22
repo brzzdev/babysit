@@ -749,7 +749,7 @@ struct CommentNode {
     author: Option<Author>,
     body: String,
     created_at: String,
-    database_id: u64,
+    full_database_id: String,
     editor: Option<Author>,
     last_edited_at: Option<String>,
     #[serde(default)]
@@ -768,7 +768,7 @@ struct DismissalNode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReviewRef {
-    database_id: u64,
+    full_database_id: String,
     state: ReviewNodeState,
 }
 
@@ -777,7 +777,7 @@ struct ReviewRef {
 struct ReviewNode {
     author: Option<Author>,
     body: String,
-    database_id: u64,
+    full_database_id: String,
     state: ReviewNodeState,
     submitted_at: Option<String>,
     url: String,
@@ -866,11 +866,11 @@ impl From<CommentNode> for Comment {
             body: node.body,
             edited_at: node.last_edited_at,
             editor: node.editor.map(Account::from),
-            id: node.database_id.to_string(),
+            id: node.full_database_id,
             reply_to: None,
             review_id: node
                 .pull_request_review
-                .map(|review| review.database_id.to_string()),
+                .map(|review| review.full_database_id),
             url: node.url,
         }
     }
@@ -889,14 +889,14 @@ fn review(node: ReviewNode, dismissals: &[DismissalNode]) -> Option<Review> {
         dismissal
             .review
             .as_ref()
-            .is_some_and(|review| review.database_id == node.database_id)
+            .is_some_and(|review| review.full_database_id == node.full_database_id)
     });
     Some(Review {
         actor: node.author.map(Account::from),
         at: Some(node.submitted_at?),
         body: node.body,
-        forge_id: Some(node.database_id.to_string()),
-        id: node.database_id.to_string(),
+        forge_id: Some(node.full_database_id.clone()),
+        id: node.full_database_id,
         lapses: false,
         state,
         url: node.url,
@@ -1826,7 +1826,7 @@ mod tests {
                 r#""nodes":[]},"reviews""#,
                 r#""nodes":[{"actor":{"__typename":"User","login":"brzzdev",
                     "id":"MDQ6VXNlcjE1Njg3NDUw"},"createdAt":"2026-10-20T19:30:00Z",
-                    "review":{"databaseId":5590011214,"state":"DISMISSED"}}]},"reviews""#,
+                    "review":{"fullDatabaseId":"5590011214","state":"DISMISSED"}}]},"reviews""#,
             );
 
         let poll = poll_with([first_page(&dismissed)]).unwrap();
@@ -1923,8 +1923,8 @@ mod tests {
                 &format!(r#""id":"{GITAR_ID}"}},"state":"PENDING""#),
             )
             .replace(
-                r#""databaseId":5590011214,"state":"COMMENTED""#,
-                r#""databaseId":5590011214,"state":"PENDING""#,
+                r#""fullDatabaseId":"5590011214","state":"COMMENTED""#,
+                r#""fullDatabaseId":"5590011214","state":"PENDING""#,
             );
 
         let poll = poll_with([first_page(&drafted)]).unwrap();

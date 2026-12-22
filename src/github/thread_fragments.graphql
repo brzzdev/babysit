@@ -6,7 +6,7 @@ fragment threadComments on PullRequestReviewCommentConnection {
   nodes {
     ...comment
     pullRequestReview {
-      databaseId
+      fullDatabaseId
       state
     }
   }
