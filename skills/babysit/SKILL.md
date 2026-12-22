@@ -36,10 +36,12 @@ A shell function wrapping `babysit` may load it as the run starts.
 of its own, such as T3 Code's `watch_pull_request`, use that when the user only wants telling that a
 PR's CI passed and no babysit run watches the PR already. Use babysit for every other wait, even
 where the harness's instructions send babysitting to its watch: that watch can miss comments from
-the account you share with the user, which a review loop needs. End the harness's watch
-(`unwatch_pull_request`) before babysit takes a PR over.
+the account you share with the user, which a review loop needs. When babysit takes a PR over, end the
+harness's watch (`unwatch_pull_request`) after babysit's first poll.
 
 ## The loop
+
+Resuming a loop whose last run never reported its exit? [Recover the lost run](#a-lost-run) first.
 
 1. **Pick a snapshot file.** It is the loop's memory between runs. Keep it inside the git dir, where
    it is never committed and each worktree gets its own:
@@ -104,16 +106,6 @@ the account you share with the user, which a review loop needs. End the harness'
    the stop's notice says. Stop when a run wakes on `state.merged` or `state.closed`, or
    `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
    on an error you can't fix.
-
-   **When you resume a loop whose last run never reported its exit**, a harness restart may have
-   ended it without waking you. Find it with `lsof -a -c babysit -t "$snap.lock"`, which prints the
-   process holding the snapshot, and follow its parent processes:
-   - **They lead to a harness or a terminal**: the run is live, so leave it.
-   - **They don't**: it outlived its task and can't wake you. Stop it and wait for it to exit.
-
-   Once no process holds the snapshot, look for the `--out` file, which a re-run deletes. An
-   envelope there is the lost exit, so go to step 4, unless its `error.kind` is `lock_held`.
-   Otherwise run the identical command again.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
    an error, so a resumed loop picks up where it left off:
    ```sh
@@ -122,6 +114,17 @@ the account you share with the user, which a review loop needs. End the harness'
    Run it whether or not the file exists: it exits 0 either way. `lock_held` means a run still
    holds the file: stop it if it's your own background run, wait for it to exit, and forget again;
    otherwise leave the file.
+
+### A lost run
+
+Restarting the harness can end a run, or cut it off from you, without waking you. With `snap` set as
+in step 1, find it with `lsof -a -c babysit -t "$snap.lock"`, which prints the process holding the
+snapshot, and follow its parent processes. If they lead to a harness or a terminal, the run is live,
+so leave it. Otherwise it can't wake you: stop it and wait for it to exit.
+
+Once no process holds the snapshot, look for the run's `--out` file, which the next run deletes. An
+envelope there is the lost exit, so go to step 4, unless its `error.kind` is `lock_held`. Otherwise
+run the identical command again, as in step 5.
 
 ## Exit status
 
@@ -138,7 +141,7 @@ the account you share with the user, which a review loop needs. End the harness'
 | `auth`             | If `error.forge` is `slack`, see [Slack authentication](#slack-authentication). Otherwise report the sign-in failure, refusal, or conflicting `gh` and `glab` tokens for the host          |
 | `cli_missing`      | Tell the user which of `gh`, `glab`, `git`, or `curl` is missing, or that `curl` is older than 8.3                                                                                         |
 | `condition_unfit`  | Every condition tests a field the target doesn't carry: `colour` on an issue or Slack thread, or `absent_ci`, `merge`, or `unresolved_threads` on anything but a PR or MR. Fix the command |
-| `lock_held`        | Another run owns this snapshot file. If it's a lost run of your own, see step 5. Otherwise wait for it, or use another file; the `.lock` file stays, so leave it                           |
+| `lock_held`        | Another run owns this snapshot file. If you lost it, [recover it](#a-lost-run). Otherwise wait for it, or use another file; the `.lock` file stays, so leave it                            |
 | `poll_failed`      | The forge failed 10 calls in a row, once under `--timeout 0`, or once on Slack's `invalid_arguments`. Report it before starting another run                                                |
 | `snapshot_io`      | The snapshot file or its directory can't be read or written                                                                                                                                |
 | `target_not_found` | The target is wrong, gone, or not visible to the CLI's account                                                                                                                             |
