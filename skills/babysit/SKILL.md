@@ -73,11 +73,13 @@ Resuming a loop whose last run never reported its exit? [Recover the lost run](#
      `codex exec` kills it when the turn ends, so keep polling within the turn.
 
    If you end your turn while the job runs, and the harness offers a tool that keeps the session
-   marked as working until a background task finishes, such as T3 Code's `t3_background_wait`:
-   when the turn leaves the user something to act on now, such as a mergeable MR, a decision only
-   they can make, or a step only they can take, leave every job unregistered for as long as that
-   holds, since only an idle thread notifies them, and clear one registered earlier by passing its
-   task ID with `waiting: false`. Otherwise register the job with it:
+   marked as working until a background task finishes, such as T3 Code's `t3_background_wait`,
+   register the job with it. When the turn leaves the user something to act on now, such as a
+   mergeable MR, a decision only they can make, or a step only they can take, add
+   `needsUserAction: true`, which tells them the thread needs them, and register the job again
+   without it once they've acted. If the tool has no such option, leave every job unregistered for as
+   long as that holds, since only an idle thread notifies them, and clear one registered earlier by
+   passing its task ID with `waiting: false`.
    - Call it after the launch's result arrives, with the task ID that result printed. It takes
      background command IDs only: a subagent keeps the session working on its own.
    - When it refuses the ID as not running, call it once more after your next tool call, since the
