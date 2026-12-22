@@ -332,19 +332,6 @@ pub fn check_host(given: &str, reference: &Reference, target: &Target) -> Result
     })
 }
 
-impl From<Failure> for Error {
-    fn from(failure: Failure) -> Self {
-        match failure.into_error() {
-            Some((forge, kind, message)) => Self::Fatal {
-                forge: Some(forge),
-                kind,
-                message,
-            },
-            None => Self::TimedOut,
-        }
-    }
-}
-
 /// The host of a web URL such as `https://github.com/o/r/pull/1`.
 fn url_host(url: &str) -> Option<&str> {
     url.split_once("://")?.1.split('/').next()
