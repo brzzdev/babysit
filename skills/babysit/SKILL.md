@@ -175,7 +175,7 @@ including your own pushes.
 | --------- | ------------------------------------------------------------------ | ---------------------------------------------------------------- |
 | `actor`   | most kinds                                                         | a login (`name[bot]` for a GitHub app), `@bot`, `@human`, `@me`  |
 | `body`    | `comment.*`, `review.submitted`, `thread.opened`, `thread.replied` | `body^=<prefix>` only: the body starts with it, case-sensitively |
-| `colour`  | `ci.settled`                                                       | `amber`, `green`, `red`                                          |
+| `colour`  | `ci.finished`, `ci.settled`                                        | `amber`, `green`, `red`                                          |
 | `state`   | `review.submitted`                                                 | `approved`, `changes_requested`, `commented`                     |
 | `subject` | `review.withdrawn`                                                 | an account selector, as for `actor`                              |
 
@@ -206,8 +206,8 @@ What bites:
 
 - **A missing field never matches.** `ci.*`, `head.pushed`, `merge.*`, and `thread.unresolved`
   carry no actor, so `--ignore 'actor=@me'` never drops them, and `actor=@human` never matches them. An account whose
-  bot flag the forge doesn't report matches neither `@bot` nor `@human`. Only `ci.settled` carries
-  a `colour`, so `ci.* colour=red` never matches `ci.absent`.
+  bot flag the forge doesn't report matches neither `@bot` nor `@human`. `ci.absent` carries no
+  `colour`, so `ci.* colour=red` never matches it.
 - **`@me` is whoever `gh` or `glab` is signed in as.** When you post through the user's CLI, that is
   the user too, so ignoring `@me` also hides their own comments, and on `state.*` it hides the merge
   or close they make. Scope it to `comment.*` and `thread.*`, and drop it when they review through
@@ -218,13 +218,15 @@ What bites:
   bot by login instead: `--ignore 'actor=gitar-bot[bot]'`.
 - **CI settles only when it can.** A head with no checks never settles, and GitHub holds back green
   until every required check has reported, so wait on `ci.*`, whose `ci.absent` covers a head no
-  check reports on, or pair `--until 'absent_ci=true'` with the colours. `ci.settled` is reported
-  when the colour changes, so a second check failing while CI is red wakes nothing.
+  check reports on, or pair `--until 'absent_ci=true'` with the colours.
+- **Red settles on the first failure**, with other checks still pending, and a second check failing
+  wakes nothing. `ci.finished` wakes once none is pending, warnings included, and lists every
+  failure. It never follows a `ci.settled` that turned red with nothing left pending.
 - **Nothing reports** a conflict clearing, or a job that isn't a deciding check finishing while
   other jobs decide. A GitLab `when: manual` job outside `rules:` is one: it defaults to
   `allow_failure: true`, while inside `rules:` it decides and holds CI amber.
-- Issues report only `comment.*` and `state.*`; a job or pipeline only `ci.settled` and
-  `state.*`; a Slack thread only `comment.*`, and its `targets[].state` stays `open`, so stop on
+- Issues report only `comment.*` and `state.*`; a pipeline only `ci.finished`, `ci.settled`, and
+  `state.*`; a job only `ci.settled` and `state.*`; a Slack thread only `comment.*`, and its `targets[].state` stays `open`, so stop on
   your goal.
 - **A retried job is a new job**, and its old URL stays failed: watch the URL `glab ci retry`
   prints. A played manual job keeps its URL, but reads amber until played, which meets
@@ -281,6 +283,11 @@ resolve from the current directory's repo. Elsewhere, take the host from the tar
   A GitHub check with `conclusion` `action_required`, no `job_id`, and a workflow run page
   (`…/actions/runs/<id>`) as its `url` is a held workflow, waiting on a maintainer's approval
   there. Tell the user and leave the approval to them, since it runs code from outside the repo.
+- **To fix every failure in one push**, on a red `ci.settled` ask the forge whether a check is still
+  pending: `gh pr checks <n> --json name,bucket`, or `glab ci get
+  --merge-request=<iid> --with-job-details`. If one is, start on the failures you have, and re-run
+  babysit for `ci.finished` before you push. If none is, `ci.settled` listed them all and no
+  `ci.finished` will come.
 - **`ci.absent`** means no check has reported on `head_sha` in the `minutes` since babysit first
   saw it: the repo, or the paths this head changes, may run no CI. Tell the user, and stop
   waiting for green unless they expect CI; if you keep watching, a check that reports later still

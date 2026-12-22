@@ -111,15 +111,15 @@ terms, separated by spaces.
 - **Repeated `--on`** rules are ORed: an event wakes when any one matches.
 - **`--ignore` wins**: an event matching any `--ignore` rule never wakes, whatever `--on` says.
 - **A missing field never matches.** `actor=@human` doesn't match an event with no actor, and with
-  no kind pattern, `colour=red` matches only `ci.settled`. A pattern whose kinds can't carry the
-  field is a usage error: `thread.opened colour=red`.
+  no kind pattern, `colour=red` matches only `ci.finished` and `ci.settled`. A pattern whose kinds
+  can't carry the field is a usage error: `thread.opened colour=red`.
 
 | Field     | Carried by                            | Values                                     |
 | --------- | ------------------------------------- | ------------------------------------------ |
 | `actor`   | every kind with an actor, below       | an account selector                        |
 | `body`    | every kind with a `body`, below       | a prefix the body starts with              |
 | `subject` | `review.withdrawn`                    | an account selector                        |
-| `colour`  | `ci.settled`                          | `amber`, `green`, `red`                    |
+| `colour`  | `ci.finished`, `ci.settled`           | `amber`, `green`, `red`                    |
 | `state`   | `review.submitted`                    | `approved`, `changes_requested`, `commented` |
 
 An account selector is a login, matched case-insensitively (a GitHub app is `<name>[bot]`), or:
@@ -148,6 +148,7 @@ Examples:
 
 ```sh
 --on 'ci.settled colour=red,amber'                      # CI failed or needs someone
+--on 'ci.finished'                                      # red CI has nothing left to run
 --on 'thread.* actor=@human'                            # any thread activity by a person
 --on 'review.submitted state=changes_requested'
 --on 'review.withdrawn subject=@me'                     # my review was dismissed or lapsed
@@ -223,6 +224,7 @@ present.
 | Kind                | Fields                                                                                           | `at` / `actor`             |
 | ------------------- | ------------------------------------------------------------------------------------------------ | -------------------------- |
 | `ci.absent`         | `head_sha`; `minutes` since babysit first saw the head open with no check reported               | neither                    |
+| `ci.finished`       | as `ci.settled`; `colour` is always `red`                                                        | neither                    |
 | `ci.settled`        | `colour`; `head_sha`; `checks` and `warnings`, arrays of checks (below)                          | neither                    |
 | `comment.created`   | `comment_id`; `body`; `reply_to` (optional: GitLab's discussion id to reply under)               | both                       |
 | `comment.edited`    | `comment_id`; `body`, the new text; `thread_id` (optional, for a comment in a thread); `reply_to` (optional) | the edit, and its editor |
@@ -247,8 +249,8 @@ id on GitLab. A check in `checks` or `warnings` is `name`; `conclusion`, the for
 lowercase, except `retargeted`; `url` (nullable); and `job_id` (optional: a GitHub Actions job or a
 GitLab job).
 
-Issues report only `comment.*` and `state.*` events, a job or pipeline only `ci.settled` and
-`state.*`, and a Slack thread only `comment.*`.
+Issues report only `comment.*` and `state.*` events, a pipeline only `ci.finished`, `ci.settled`,
+and `state.*`, a job only `ci.settled` and `state.*`, and a Slack thread only `comment.*`.
 `ci.absent` and `merge.*` events come only from an open target, and an event about the target as a
 whole (`ci.*`, `head.pushed`, `merge.*`) has no `at` or `actor`. Within one target, events are
 ordered by `at`, untimed ones last; targets follow the order they were given in.
@@ -267,9 +269,18 @@ Until then CI is unsettled and reports nothing. **No deciding checks doesn't mea
 with no checks never settles, and one whose required checks haven't all reported never settles
 green.
 
-`ci.absent` reports such a head 15 minutes after babysit first saw it open with no check reported:
-no GitHub check run, status, or held workflow, and no GitLab pipeline. It is reported once per
-head, and runs that share a `--snapshot` share its clock, so a later run neither restarts it nor
+`ci.finished` reports that red CI has run to its end: `ci.settled` reported the head red while
+checks were still pending, and now none is, warnings included. Its `checks` and `warnings` list every
+failure, so an agent can fix them all in one push. When nothing is pending as CI turns red,
+`ci.settled` already lists everything and no `ci.finished` follows. A first poll that finds CI red
+with a check pending counts that red as reported, so its finish is reported; one that finds red CI
+finished reports nothing. A head reports `ci.finished` once, across every run that shares the
+`--snapshot`, until a check turns pending again: a re-run, or a check first reporting late, lets it
+be reported again once CI finishes.
+
+`ci.absent` reports a head with no checks 15 minutes after babysit first saw it open with no check
+reported: no GitHub check run, status, or held workflow, and no GitLab pipeline. It is reported once
+per head, and runs that share a `--snapshot` share its clock, so a later run neither restarts it nor
 reports the head again. A push starts the clock again for the new head, and so does reopening the
 target. A check reporting after `ci.absent` settles CI as usual, with `ci.settled`. A target
 summary's `absent_ci` is `true` while the target is open, its head was reported by `ci.absent`, and

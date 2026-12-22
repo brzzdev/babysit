@@ -31,13 +31,10 @@ pub struct Event {
 pub enum Detail {
     #[serde(rename = "ci.absent")]
     CiAbsent { head_sha: String, minutes: u64 },
+    #[serde(rename = "ci.finished")]
+    CiFinished(CiReport),
     #[serde(rename = "ci.settled")]
-    CiSettled {
-        colour: Colour,
-        head_sha: String,
-        checks: Vec<CheckReport>,
-        warnings: Vec<CheckReport>,
-    },
+    CiSettled(CiReport),
     #[serde(rename = "comment.created")]
     CommentCreated {
         comment_id: String,
@@ -104,6 +101,15 @@ pub enum Detail {
     ThreadUnresolved { thread_id: String, reply_to: String },
 }
 
+/// `checks` are the deciding checks that failed or wait, and `warnings` the others that failed.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct CiReport {
+    pub colour: Colour,
+    pub head_sha: String,
+    pub checks: Vec<CheckReport>,
+    pub warnings: Vec<CheckReport>,
+}
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct CheckReport {
     pub name: String,
@@ -140,7 +146,8 @@ impl Detail {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::CiAbsent { .. } => "ci.absent",
-            Self::CiSettled { .. } => "ci.settled",
+            Self::CiFinished(_) => "ci.finished",
+            Self::CiSettled(_) => "ci.settled",
             Self::CommentCreated { .. } => "comment.created",
             Self::CommentEdited { .. } => "comment.edited",
             Self::HeadPushed { .. } => "head.pushed",
@@ -175,6 +182,15 @@ impl Ci {
         }
         self.required_known.then_some(Colour::Green)
     }
+
+    /// Whether CI is red while any check, deciding or not, is still pending.
+    fn red_unfinished(&self) -> bool {
+        self.colour() == Some(Colour::Red)
+            && self
+                .checks
+                .iter()
+                .any(|check| check.assessment == Assessment::Pending)
+    }
 }
 
 impl Snapshot {
@@ -188,6 +204,7 @@ impl Snapshot {
                 colour: poll.ci.as_ref().and_then(Ci::colour),
                 merge,
                 merge_head: merge.and(poll.head.clone()),
+                red_unfinished: poll.ci.as_ref().is_some_and(Ci::red_unfinished),
             },
             poll,
         }
@@ -231,12 +248,17 @@ pub fn diff(baseline: &Snapshot, poll: Poll, now: SystemTime) -> (Vec<Event>, Sn
     events.extend(ci_absent);
     // Unsettled CI keeps no colour, so settling again after a re-run is reported again.
     let colour = poll.ci.as_ref().and_then(Ci::colour);
+    let red_unfinished = poll.ci.as_ref().is_some_and(Ci::red_unfinished);
     if let Some(ci) = &poll.ci
         && let Some(head) = &poll.head
         && let Some(colour) = colour
-        && previous != Some(colour)
     {
-        events.push(ci_settled(&poll, head, ci, colour));
+        let report = ci_report(head, ci, colour);
+        if previous != Some(colour) {
+            events.push(on_target(&poll, Detail::CiSettled(report)));
+        } else if reported.red_unfinished && !red_unfinished {
+            events.push(on_target(&poll, Detail::CiFinished(report)));
+        }
     }
     if poll.state != baseline.state {
         events.push(state_changed(&poll));
@@ -265,6 +287,7 @@ pub fn diff(baseline: &Snapshot, poll: Poll, now: SystemTime) -> (Vec<Event>, Sn
                 colour,
                 merge,
                 merge_head,
+                red_unfinished,
             },
         },
     )
@@ -386,8 +409,7 @@ fn on_target(poll: &Poll, detail: Detail) -> Event {
     }
 }
 
-/// Lists the deciding checks that failed or block, and as warnings the other checks that failed.
-fn ci_settled(poll: &Poll, head: &str, ci: &Ci, colour: Colour) -> Event {
+fn ci_report(head: &str, ci: &Ci, colour: Colour) -> CiReport {
     let reports = |keep: fn(&Check) -> bool| {
         ci.checks
             .iter()
@@ -400,18 +422,14 @@ fn ci_settled(poll: &Poll, head: &str, ci: &Ci, colour: Colour) -> Event {
             })
             .collect()
     };
-    on_target(
-        poll,
-        Detail::CiSettled {
-            colour,
-            head_sha: head.to_owned(),
-            checks: reports(|check| {
-                check.deciding
-                    && matches!(check.assessment, Assessment::Failed | Assessment::Waiting)
-            }),
-            warnings: reports(|check| !check.deciding && check.assessment == Assessment::Failed),
-        },
-    )
+    CiReport {
+        colour,
+        head_sha: head.to_owned(),
+        checks: reports(|check| {
+            check.deciding && matches!(check.assessment, Assessment::Failed | Assessment::Waiting)
+        }),
+        warnings: reports(|check| !check.deciding && check.assessment == Assessment::Failed),
+    }
 }
 
 fn comment_created(comment: &Comment) -> Event {
@@ -547,7 +565,7 @@ fn resolution(thread: &Thread) -> Event {
 #[cfg(test)]
 fn label(event: &Event) -> String {
     match &event.detail {
-        Detail::CiSettled { colour, .. } => format!("ci.settled {colour:?}"),
+        Detail::CiSettled(CiReport { colour, .. }) => format!("ci.settled {colour:?}"),
         detail => detail.kind().to_owned(),
     }
 }
@@ -1040,7 +1058,7 @@ mod tests {
         assert_eq!(
             events,
             [Event {
-                detail: Detail::CiSettled {
+                detail: Detail::CiSettled(CiReport {
                     colour: Colour::Red,
                     head_sha: A.to_owned(),
                     checks: vec![CheckReport {
@@ -1050,7 +1068,7 @@ mod tests {
                         job_id: Some("test-job".to_owned()),
                     }],
                     warnings: Vec::new(),
-                },
+                }),
                 url: poll(&[]).url,
                 at: None,
                 actor: None,
@@ -1112,13 +1130,81 @@ mod tests {
             steps,
             [
                 vec![],
-                vec![],
+                vec!["ci.finished"],
                 vec![],
                 vec!["ci.settled Red"],
                 vec![],
                 vec!["ci.settled Green"],
             ],
         );
+    }
+
+    #[test]
+    fn red_ci_reports_finishing_once_when_its_last_check_of_any_kind_does() {
+        use Assessment::{Failed, Passed, Pending};
+        let red_with = |lint, coverage| {
+            on(
+                A,
+                vec![
+                    check("test", true, Failed),
+                    check("lint", true, lint),
+                    check("coverage", false, coverage),
+                ],
+            )
+        };
+
+        let replayed = replay(
+            on(A, vec![check("test", true, Pending)]),
+            vec![
+                red_with(Pending, Pending),
+                red_with(Failed, Pending),
+                red_with(Failed, Failed),
+                red_with(Failed, Failed),
+                red_with(Pending, Failed),
+                red_with(Passed, Passed),
+                red_with(Pending, Passed),
+                on(B, vec![check("test", true, Failed)]),
+            ],
+        );
+
+        let kinds: Vec<Vec<_>> = replayed
+            .iter()
+            .map(|(events, _)| events.iter().map(|event| event.detail.kind()).collect())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                vec!["ci.settled"],
+                vec![],
+                vec!["ci.finished"],
+                vec![],
+                vec![],
+                vec!["ci.finished"],
+                vec![],
+                vec!["ci.settled", "head.pushed"],
+            ],
+        );
+        let printed = |step: usize| serde_json::to_value(&replayed[step].0[0].detail).unwrap();
+        let failed = |name: &str| {
+            json!({
+                "name": name,
+                "conclusion": "failed",
+                "url": format!("https://github.com/o/r/actions/runs/1/job/{name}"),
+                "job_id": format!("{name}-job"),
+            })
+        };
+        assert_eq!(
+            printed(2),
+            json!({
+                "kind": "ci.finished",
+                "colour": "red",
+                "head_sha": A,
+                "checks": [failed("test"), failed("lint")],
+                "warnings": [failed("coverage")],
+            }),
+        );
+        assert_eq!(printed(5)["checks"], json!([failed("test")]));
+        assert_eq!(printed(5)["warnings"], json!([]));
     }
 
     #[test]

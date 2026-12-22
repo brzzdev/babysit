@@ -1429,6 +1429,48 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_file_from_0_6_1_resumes_without_reporting_red_ci_that_already_finished() {
+        let sandbox = Sandbox::new("from-0.6.1");
+        let recorded = json!({
+            "version": 1,
+            "targets": {
+                URL: {
+                    "forge_id": NODE_ID,
+                    "url": URL,
+                    "snapshot": {
+                        "comments": [],
+                        "head": "abc123",
+                        "reviews": [],
+                        "state": "open",
+                        "threads": [],
+                        "reported": {
+                            "colour": "red",
+                            "merge": "clean",
+                            "merge_head": "abc123",
+                        },
+                    },
+                },
+            },
+        });
+        fs::write(sandbox.snapshot(), recorded.to_string()).unwrap();
+        let once = args(&[URL], &sandbox.snapshot(), Some(0));
+        let red_with = |lint| {
+            on(
+                "abc123",
+                vec![
+                    check("test", true, Assessment::Failed),
+                    check("lint", true, lint),
+                ],
+            )
+        };
+        let events = |lint| watch(&once, vec![returns(URL, red_with(lint))]).1["events"].clone();
+
+        assert_eq!(events(Assessment::Failed), json!([]));
+        assert_eq!(events(Assessment::Pending), json!([]));
+        assert_eq!(events(Assessment::Failed)[0]["kind"], "ci.finished");
+    }
+
+    #[test]
     fn an_ignored_event_is_saved_as_seen_for_later_runs() {
         let sandbox = Sandbox::new("ignored");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
