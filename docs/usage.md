@@ -283,6 +283,9 @@ job decides or the pipeline was skipped. A retargeted merge request's one decidi
 failed check that doesn't decide is a **warning**: `checks` lists the deciding checks that failed or
 wait, and `warnings` the warnings.
 
+On GitHub, a check counts at its latest attempt. A job that one workflow runs for several events,
+such as `push` and `pull_request`, is a separate check for each, as in `gh pr checks`.
+
 A **held workflow** is a GitHub Actions workflow on a pull request's head that waits on a
 maintainer's approval before running any job, as on a fork's pull request. It is a check that
 waits, named after the workflow, with `conclusion` `action_required`, no `job_id`, and as its `url`

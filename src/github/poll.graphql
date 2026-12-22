@@ -108,6 +108,7 @@ query (
                         databaseId
                       }
                       workflowRun {
+                        event
                         workflow {
                           databaseId
                         }
