@@ -612,7 +612,7 @@ struct Schedule {
 /// A host's rate-limit standing since its last successful poll.
 #[derive(Default)]
 struct Cooldown {
-    /// Consecutive rate limits that named no wait.
+    /// Consecutive rate limits that named no wait, or one of zero.
     backoffs: u32,
     until: Option<SystemTime>,
 }
@@ -703,8 +703,8 @@ impl Schedule {
         }
     }
 
-    /// When the host may be called again: `retry-after`, the quota reset, or a doubling backoff;
-    /// `once` holds nothing.
+    /// When the host may be called again: a `retry-after` above zero, the quota reset, or a
+    /// doubling backoff; `once` holds nothing.
     fn rate_limited(&mut self, host: &str, hints: Hints, now: SystemTime) -> Option<SystemTime> {
         if self.once {
             return None;
@@ -712,6 +712,7 @@ impl Schedule {
         let cooldown = self.hosts.entry(host.to_owned()).or_default();
         let named = hints
             .retry_after
+            .filter(|after| !after.is_zero())
             .map(|after| now + after)
             .or(refill(hints, now));
         let until = named.unwrap_or_else(|| {
@@ -2664,8 +2665,9 @@ mod tests {
         let sandbox = Sandbox::new("doubling");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
         let limited = || fails(URL, rate_limited(Hints::default()));
-        let polls = (0..5)
-            .map(|_| limited())
+        let polls = [fails(URL, rate_limited(retry_after(0)))]
+            .into_iter()
+            .chain((0..4).map(|_| limited()))
             .chain([returns(URL, poll(&["1"])), limited()])
             .chain([returns(URL, poll(&["1", "2"]))])
             .collect();

@@ -555,7 +555,8 @@ Every call due in a round is still made, so a wake in the same round wins: the r
 with `error: null`, and the failing target's entry stays unsaved, so the next run meets the error
 again. Each call to a CLI gets 60 seconds. A rate limit isn't a failure: babysit waits for the
 `retry-after` or the quota reset the forge names, or else backs off from 60 seconds, doubling up to
-15 minutes, and notes the wait on stderr. Other hosts keep polling meanwhile.
+15 minutes, and notes the wait on stderr. A `retry-after` of 0 names no wait. Other hosts keep
+polling meanwhile.
 
 With `--timeout`, the run ends `timed_out` once the next call would be due past the deadline, or
 when the deadline kills a call in flight, unless the conditions were met first. `--timeout 0`
