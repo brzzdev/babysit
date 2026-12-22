@@ -4,6 +4,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const CALL_LIMIT: Duration = Duration::from_secs(60);
+/// Variables that make gh colour, or page, output it writes to a pipe.
+const TERMINAL_FORCING: [&str; 2] = ["CLICOLOR_FORCE", "GH_FORCE_TTY"];
 const WAIT_STEP: Duration = Duration::from_millis(10);
 
 pub struct Output {
@@ -54,13 +56,16 @@ impl Exec for SystemExec {
         args: &[&str],
         deadline: Option<SystemTime>,
     ) -> Result<Output, Error> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(Error::Io)?;
+            .stderr(Stdio::piped());
+        for variable in TERMINAL_FORCING {
+            command.env_remove(variable);
+        }
+        let mut child = command.spawn().map_err(Error::Io)?;
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
         let call_limit = Instant::now() + self.call_limit;
