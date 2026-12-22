@@ -36,9 +36,9 @@ A shell function wrapping `babysit` may load it as the run starts.
 of its own, such as T3 Code's `watch_pull_request`, use that when the user only wants telling that a
 PR's CI passed and no babysit run watches the PR already. Use babysit for every other wait, even
 where the harness's instructions send babysitting to its watch: that watch can miss comments from
-the account you share with the user, which a review loop needs. When babysit takes a PR over, start its
-run, end the harness's watch (`unwatch_pull_request`), then read the comments already on the PR,
-since they won't wake you.
+the account you share with the user, which a review loop needs. When babysit takes a PR over, start
+its run, end the harness's watch (`unwatch_pull_request`), then read the comments and reviews
+already on the PR, since they won't wake you.
 
 ## The loop
 
@@ -120,8 +120,9 @@ Resuming a loop whose last run never reported its exit? [Recover the lost run](#
 
 Restarting the harness can end a run, or cut it off from you, without waking you. With `snap` set as
 in step 1, find it with `lsof -a -c babysit -t "$snap.lock"`, which prints the process holding the
-snapshot, and follow its parent processes. If they lead to a harness or a terminal, the run is live,
-so leave it. Otherwise it can't wake you: stop it and wait for it to exit.
+snapshot, and follow its parent processes. If they include the harness process your own shell runs
+under, the run is live, so leave it. If they lead to another harness or a terminal, it may be someone
+else's, so tell the user. Otherwise it can't wake you: stop it and wait for it to exit.
 
 Once no process holds the snapshot, look for the run's `--out` file, which the next run deletes. An
 envelope there is the lost exit, so go to step 4, unless its `error.kind` is `lock_held`. Otherwise
