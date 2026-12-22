@@ -10,6 +10,8 @@ use crate::reference::{self, Locus, Name, Prefix, Reference};
 use crate::snapshot_file::SnapshotFile;
 
 const GITHUB_HOST: &str = "github.com";
+/// Where GitHub serves SSH over port 443, for networks that block port 22.
+const GITHUB_SSH_HOST: &str = "ssh.github.com";
 const GITLAB_HOST: &str = "gitlab.com";
 const EXIT_NOT_FOUND: i32 = 127;
 const PASS_THE_URL: &str = "pass the target's URL instead";
@@ -393,10 +395,12 @@ fn parse_remotes(listing: &str) -> impl Iterator<Item = Remote> {
     })
 }
 
-/// A `git remote -v` line's remote name and URL, when it lists the URL for `direction`.
+/// A `git remote -v` line's remote name and URL, when it lists the URL for `direction`. A partial
+/// clone's filter follows the direction, as in `(fetch) [blob:none]`.
 fn remote_url<'a>(line: &'a str, direction: &str) -> Option<(&'a str, &'a str)> {
     let (name, rest) = line.split_once('\t')?;
-    Some((name, rest.strip_suffix(direction)?))
+    let (url, filter) = rest.rsplit_once(direction)?;
+    (filter.is_empty() || filter.starts_with(" [")).then_some((name, url))
 }
 
 /// The remote name and project glab resolved the base repository to: the first remote in glab's
@@ -473,7 +477,10 @@ fn split_remote_url(url: &str) -> Option<(String, String)> {
     let authority = if is_http {
         authority
     } else {
-        without_port(authority)
+        match without_port(authority) {
+            host if host.eq_ignore_ascii_case(GITHUB_SSH_HOST) => GITHUB_HOST,
+            host => host,
+        }
     };
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
@@ -701,15 +708,26 @@ mod tests {
 
     #[test]
     fn locates_the_only_github_remote() {
-        let script = Script::new([
-            remotes(&[("origin", "git@github.com:o/r.git")]),
-            (GH_RESOLVED.to_owned(), Ok(Output::exited(1, ""))),
-        ]);
+        for listing in [
+            "origin\tgit@github.com:o/r.git (fetch)\n\
+             origin\tgit@github.com:o/r.git (push)\n",
+            // A partial clone.
+            "origin\thttps://github.com/o/r.git (fetch) [blob:none]\n\
+             origin\thttps://github.com/o/r.git (push)\n",
+            "origin\tssh://git@ssh.github.com:443/o/r.git (fetch)\n\
+             origin\tssh://git@ssh.github.com:443/o/r.git (push)\n",
+        ] {
+            let script = Script::new([
+                ("git remote -v".to_owned(), Ok(Output::exited(0, listing))),
+                (GH_RESOLVED.to_owned(), Ok(Output::exited(1, ""))),
+            ]);
 
-        assert_eq!(
-            locate(&script, &checkout()),
-            Ok(located("github.com", "o", "r"))
-        );
+            assert_eq!(
+                locate(&script, &checkout()),
+                Ok(located("github.com", "o", "r")),
+                "{listing}",
+            );
+        }
     }
 
     #[test]

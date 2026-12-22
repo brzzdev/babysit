@@ -66,7 +66,8 @@ one of two ways:
   GitLab, `#<n>` is an issue and `!<n>` a merge request. babysit picks the project `gh pr view` or
   `glab mr view` would: the default `gh repo set-default` or glab recorded, else the only remote on
   that forge. A host other than github.com or gitlab.com belongs to whichever CLI holds a token for
-  it. Anything ambiguous is a usage error asking for the URL instead.
+  it. babysit doesn't look up SSH host aliases, so pass the URL where the remote uses one. Anything
+  ambiguous is a usage error asking for the URL instead.
 
 Several targets can be watched in one run. A target's identity is the URL its forge reports, which
 the envelope prints as `target`; two names for the same target are watched once. A job's or
