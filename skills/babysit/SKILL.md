@@ -32,7 +32,17 @@ A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with t
 `BABYSIT_SLACK_TOKEN`. Include the Slack target even if the variable is unset in your shell.
 A shell function wrapping `babysit` may load it as the run starts.
 
+**Give each PR one watcher.** With two, one event wakes you twice. Where the harness has a PR watch
+of its own, such as T3 Code's `watch_pull_request`, use that when the user only wants telling that a
+PR's CI passed and no babysit run watches the PR already. Use babysit for every other wait, even
+where the harness's instructions send babysitting to its watch: that watch can miss comments from
+the account you share with the user, which a review loop needs. When babysit takes a PR over, start
+its run, end the harness's watch (`unwatch_pull_request`), then read the comments and reviews
+already on the PR, since they won't wake you.
+
 ## The loop
+
+Resuming a loop whose last run never reported its exit? [Recover the lost run](#a-lost-run) first.
 
 1. **Pick a snapshot file.** It is the loop's memory between runs. Keep it inside the git dir, where
    it is never committed and each worktree gets its own:
@@ -51,11 +61,11 @@ A shell function wrapping `babysit` may load it as the run starts.
    `conflicted` `merge`, and nonzero `unresolved_threads` it shows is yours to deal with: none of
    them will wake you.
 3. **Wait.** Start the run as a background job, as step 2's command if you ran it, with the
-   `--timeout` below, before you deal with anything step 2 showed, so anything landing meanwhile
-   wakes it. It runs
-   until a wake, `met`, an error, or its `--timeout`; `met` ends an `--until` wait, so go to step 6:
-   - **Claude Code**: `run_in_background`, with `--out` naming a file of its own (see
-     [Acting on a wake](#acting-on-a-wake)). The harness re-invokes you when it exits and reports
+   `--timeout` below and `--out` naming a file of its own (see
+   [Acting on a wake](#acting-on-a-wake)), before you deal with anything step 2 showed, so anything
+   landing meanwhile wakes it. It runs until a wake, `met`, an error, or its `--timeout`; `met` ends
+   an `--until` wait, so go to step 6:
+   - **Claude Code**: `run_in_background`. The harness re-invokes you when it exits and reports
      babysit's exit status.
    - **Codex**: the command keeps running in its session but nothing re-invokes you, so poll it
      with an empty `write_stdin` until it exits; each poll returns within
@@ -63,11 +73,13 @@ A shell function wrapping `babysit` may load it as the run starts.
      `codex exec` kills it when the turn ends, so keep polling within the turn.
 
    If you end your turn while the job runs, and the harness offers a tool that keeps the session
-   marked as working until a background task finishes, such as T3 Code's `t3_background_wait`:
-   when the turn leaves the user something to act on now, such as a mergeable MR, a decision only
-   they can make, or a step only they can take, leave every job unregistered for as long as that
-   holds, since only an idle thread notifies them, and clear one registered earlier by passing its
-   task ID with `waiting: false`. Otherwise register the job with it:
+   marked as working until a background task finishes, such as T3 Code's `t3_background_wait`,
+   register the job with it. When the turn leaves the user something to act on now, such as a
+   mergeable MR, a decision only they can make, or a step only they can take, add
+   `needsUserAction: true`, which tells them the thread needs them, and register the job again
+   without it once they've acted. If the tool has no such option, leave every job unregistered for as
+   long as that holds, since only an idle thread notifies them, and clear one registered earlier by
+   passing its task ID with `waiting: false`.
    - Call it after the launch's result arrives, with the task ID that result printed. It takes
      background command IDs only: a subagent keeps the session working on its own.
    - When it refuses the ID as not running, call it once more after your next tool call, since the
@@ -106,6 +118,19 @@ A shell function wrapping `babysit` may load it as the run starts.
    holds the file: stop it if it's your own background run, wait for it to exit, and forget again;
    otherwise leave the file.
 
+### A lost run
+
+Restarting the harness can end a run, or cut it off from you, without waking you. With `snap` set as
+in step 1, find it with `lsof -a -c babysit -t "$snap.lock"`, which prints the process holding the
+snapshot, and follow its parent processes. If they include the nearest `claude` or `codex` process
+above your own shell, the run is live, so leave it. If they lead to another session or a terminal, it
+may be someone else's, so tell the user. Otherwise it can't wake you: stop it and wait for it to
+exit.
+
+Once no process holds the snapshot, look for the run's `--out` file, which the next run deletes. An
+envelope there is the lost exit, so go to step 4, unless its `error.kind` is `lock_held`. Otherwise
+run the identical command again, as in step 5.
+
 ## Exit status
 
 | Exit | `outcome`   | Do                                                                                                                                       |
@@ -121,7 +146,7 @@ A shell function wrapping `babysit` may load it as the run starts.
 | `auth`             | If `error.forge` is `slack`, see [Slack authentication](#slack-authentication). Otherwise report the sign-in failure, refusal, or conflicting `gh` and `glab` tokens for the host          |
 | `cli_missing`      | Tell the user which of `gh`, `glab`, `git`, or `curl` is missing, or that `curl` is older than 8.3                                                                                         |
 | `condition_unfit`  | Every condition tests a field the target doesn't carry: `colour` on an issue or Slack thread, or `absent_ci`, `merge`, or `unresolved_threads` on anything but a PR or MR. Fix the command |
-| `lock_held`        | Another run owns this snapshot file. Wait for it, or use another file; the `.lock` file stays, so leave it                                                                                 |
+| `lock_held`        | Another run owns this snapshot file. If you lost it, [recover it](#a-lost-run). Otherwise wait for it, or use another file; the `.lock` file stays, so leave it                            |
 | `poll_failed`      | The forge failed 10 calls in a row, once under `--timeout 0`, or once on Slack's `invalid_arguments`. Report it before starting another run                                                |
 | `snapshot_io`      | The snapshot file or its directory can't be read or written                                                                                                                                |
 | `target_not_found` | The target is wrong, gone, or not visible to the CLI's account                                                                                                                             |
