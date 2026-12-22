@@ -36,8 +36,8 @@ A shell function wrapping `babysit` may load it as the run starts.
 of its own, such as T3 Code's `watch_pull_request`, use that when the user only wants telling that a
 PR's CI passed and no babysit run watches the PR already. Use babysit for every other wait, even
 where the harness's instructions send babysitting to its watch: that watch can miss comments from
-the account you share with the user, which a review loop needs. End the harness's watch on a PR
-before babysit takes it over, as with `unwatch_pull_request`.
+the account you share with the user, which a review loop needs. End the harness's watch
+(`unwatch_pull_request`) before babysit takes a PR over.
 
 ## The loop
 
@@ -105,13 +105,15 @@ before babysit takes it over, as with `unwatch_pull_request`.
    `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
    on an error you can't fix.
 
-   **When you resume a loop whose last run never reported its exit**, look for its `--out` file
-   first: an envelope there is that exit, and a re-run would delete it, so go to step 4. With no
-   file, check that the task still runs, since restarting the harness can end it without waking
-   you: `t3_background_wait` refuses the ID of a task that has ended, and registers one that still
-   runs, so clear that where step 3 wants none. If the task is gone, run the identical command
-   again. `lock_held` then means the old process outlived its task and can't wake you: stop the
-   process `lsof -t "$snap.lock"` prints, wait for it to exit, and run the command once more.
+   **When you resume a loop whose last run never reported its exit**, check that its task still
+   runs, since restarting the harness can end it without waking you. `t3_background_wait` refuses
+   the ID of a task that has ended, and registers one that still runs, so clear that where step 3
+   wants none. If the task is gone:
+   - Stop the process `lsof -t "$snap.lock"` prints, if any, and wait for it to exit: it outlived its
+     task and can't wake you. Leave it if its parent processes lead back to a harness or a terminal,
+     since that is someone's live run, and treat it as `lock_held` below.
+   - Then look for the `--out` file, which a re-run deletes. An envelope there is the lost exit, so
+     go to step 4, unless its `error.kind` is `lock_held`. Otherwise run the identical command again.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
    an error, so a resumed loop picks up where it left off:
    ```sh
