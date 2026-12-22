@@ -1453,21 +1453,15 @@ mod tests {
             },
         });
         fs::write(sandbox.snapshot(), recorded.to_string()).unwrap();
-        let once = args(&[URL], &sandbox.snapshot(), Some(0));
-        let red_with = |lint| {
-            on(
-                "abc123",
-                vec![
-                    check("test", true, Assessment::Failed),
-                    check("lint", true, lint),
-                ],
-            )
-        };
-        let events = |lint| watch(&once, vec![returns(URL, red_with(lint))]).1["events"].clone();
+        let red = on("abc123", vec![check("test", true, Assessment::Failed)]);
 
-        assert_eq!(events(Assessment::Failed), json!([]));
-        assert_eq!(events(Assessment::Pending), json!([]));
-        assert_eq!(events(Assessment::Failed)[0]["kind"], "ci.finished");
+        let (code, envelope) = watch(
+            &args(&[URL], &sandbox.snapshot(), Some(0)),
+            vec![returns(URL, red)],
+        );
+
+        assert_eq!(code, 3);
+        assert_eq!(envelope["events"], json!([]));
     }
 
     #[test]

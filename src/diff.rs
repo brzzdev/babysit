@@ -183,7 +183,7 @@ impl Ci {
         self.required_known.then_some(Colour::Green)
     }
 
-    /// Whether CI is red while any check, deciding or not, is still pending.
+    /// Pending checks count whether or not they decide.
     fn red_unfinished(&self) -> bool {
         self.colour() == Some(Colour::Red)
             && self

@@ -285,17 +285,20 @@ resolve from the current directory's repo. Elsewhere, take the host from the tar
   A GitHub check with `conclusion` `action_required`, no `job_id`, and a workflow run page
   (`…/actions/runs/<id>`) as its `url` is a held workflow, waiting on a maintainer's approval
   there. Tell the user and leave the approval to them, since it runs code from outside the repo.
-- **To fix every failure in one push** when CI is red, ask the forge whether a check is pending:
+- **To fix every failure in one push** when CI is red, work from a snapshot file that has already
+  seen it red: the one whose run woke on it, or, after an `--until` wait, whose file step 6 forgets,
+  a new one you take stock with as in step 2. Only then ask the forge whether a check is pending:
   - GitHub: `gh pr checks <n> --json link,name,state`. Pending is a `state` of `IN_PROGRESS`,
     `PENDING`, `QUEUED`, or `REQUESTED`. Go by `state`, since `gh`'s `pending` bucket also holds
     checks that `ci.finished` doesn't wait for.
   - GitLab: `glab ci get --merge-request=<iid> --with-job-details`. Go by the pipeline's `status`,
-    since the job list omits trigger jobs: `failed`, `canceled`, or `manual` means none is pending.
+    since the job list omits trigger jobs: `failed` or `canceled` means none is pending, and so does
+    `manual` unless a job is `preparing` or `scheduled`.
 
-  If one is, start on the failures you have, and before you push, wait for `ci.finished` in a run
-  with `--on 'ci.*'` and no `--until` on `colour`, which red already meets. If none is, push once
-  you've fixed every failure this output shows as well as those babysit listed, since some may have
-  landed after its poll.
+  If one is, start a run on that file with `--on 'ci.*'` and no `--until` on `colour`, which red
+  already meets, fix the failures you have meanwhile, and push once `ci.finished` has listed the
+  rest. If none is, push once you've fixed every failure this output shows as well as those babysit
+  listed, since some may have landed after its poll.
 - **`ci.absent`** means no check has reported on `head_sha` in the `minutes` since babysit first
   saw it: the repo, or the paths this head changes, may run no CI. Tell the user, and stop
   waiting for green unless they expect CI; if you keep watching, a check that reports later still

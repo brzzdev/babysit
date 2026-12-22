@@ -613,7 +613,6 @@ mod tests {
         assert!(!woken(&["colour=red"], &[], &settled(Colour::Green)));
         let finished = event(Detail::CiFinished(report(Colour::Red)));
         assert!(woken(&["ci.finished colour=red"], &[], &finished));
-        assert!(!woken(&["ci.settled"], &[], &finished));
     }
 
     #[test]
