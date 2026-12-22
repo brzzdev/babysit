@@ -1115,9 +1115,8 @@ mod tests {
         );
 
         let steps = steps(
-            failing(),
+            failing_while_another_runs,
             vec![
-                failing_while_another_runs,
                 failing(),
                 rerun(),
                 failing(),
@@ -1129,7 +1128,6 @@ mod tests {
         assert_eq!(
             steps,
             [
-                vec![],
                 vec!["ci.finished"],
                 vec![],
                 vec!["ci.settled Red"],

@@ -295,9 +295,12 @@ resolve from the current directory's repo. Elsewhere, take the host from the tar
     since the job list omits trigger jobs: `failed` or `canceled` means none is pending, and so does
     `manual` unless a job is `preparing` or `scheduled`.
 
-  If one is, start a run on that file with `--on 'ci.*'` and no `--until` on `colour`, which red
-  already meets, fix the failures you have meanwhile, and push once `ci.finished` has listed the
-  rest. If none is, push once you've fixed every failure this output shows as well as those babysit
+  If one is, start a run on that file, fix the failures you have meanwhile, and push once
+  `ci.finished` has listed the rest. On a loop's file, run the loop's own command as in step 5,
+  adding `--on 'ci.finished'` if its rules don't cover it; on a new one, pass `--on 'ci.*'` and
+  `--on 'state.*'`. Pass no `--until` on `colour`, which red already meets.
+
+  If none is, push once you've fixed every failure this output shows as well as those babysit
   listed, since some may have landed after its poll.
 - **`ci.absent`** means no check has reported on `head_sha` in the `minutes` since babysit first
   saw it: the repo, or the paths this head changes, may run no CI. Tell the user, and stop
