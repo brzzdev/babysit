@@ -120,9 +120,10 @@ Resuming a loop whose last run never reported its exit? [Recover the lost run](#
 
 Restarting the harness can end a run, or cut it off from you, without waking you. With `snap` set as
 in step 1, find it with `lsof -a -c babysit -t "$snap.lock"`, which prints the process holding the
-snapshot, and follow its parent processes. If they include the harness process your own shell runs
-under, the run is live, so leave it. If they lead to another harness or a terminal, it may be someone
-else's, so tell the user. Otherwise it can't wake you: stop it and wait for it to exit.
+snapshot, and follow its parent processes. If they include the nearest `claude` or `codex` process
+above your own shell, the run is live, so leave it. If they lead to another session or a terminal, it
+may be someone else's, so tell the user. Otherwise it can't wake you: stop it and wait for it to
+exit.
 
 Once no process holds the snapshot, look for the run's `--out` file, which the next run deletes. An
 envelope there is the lost exit, so go to step 4, unless its `error.kind` is `lock_held`. Otherwise
