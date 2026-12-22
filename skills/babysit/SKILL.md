@@ -32,12 +32,12 @@ A Slack thread needs `curl` 8.3 or later and a Slack user token (`xoxp-`) with t
 `BABYSIT_SLACK_TOKEN`. Include the Slack target even if the variable is unset in your shell.
 A shell function wrapping `babysit` may load it as the run starts.
 
-**Give each PR one watcher.** Where the harness has a PR watch of its own, such as T3 Code's
-`watch_pull_request`, use that when the user only wants telling that a PR's CI passed. Use babysit
-for every other wait, even where the harness's instructions send babysitting to its watch: that
-watch can miss comments from the account you share with the user, which a review loop needs. Before
-babysit takes over a PR, end the harness's watch on it, as with `unwatch_pull_request`: with both
-running, one event wakes you twice.
+**Give each PR one watcher.** With two, one event wakes you twice. Where the harness has a PR watch
+of its own, such as T3 Code's `watch_pull_request`, use that when the user only wants telling that a
+PR's CI passed and no babysit run watches the PR already. Use babysit for every other wait, even
+where the harness's instructions send babysitting to its watch: that watch can miss comments from
+the account you share with the user, which a review loop needs. End the harness's watch on a PR
+before babysit takes it over, as with `unwatch_pull_request`.
 
 ## The loop
 
@@ -105,11 +105,13 @@ running, one event wakes you twice.
    `targets[].state` reads `merged` or `closed`, when the goal you were waiting for is reached, or
    on an error you can't fix.
 
-   **When you resume a loop whose last run never reported its exit**, check that its task still
-   runs: restarting the harness can end it without waking you. If the harness no longer knows the
-   task, as when `t3_background_wait` refuses its ID, run the identical command again. `lock_held`
-   then means the old process outlived its task and can't wake you: stop that process, and run the
-   command once more.
+   **When you resume a loop whose last run never reported its exit**, look for its `--out` file
+   first: an envelope there is that exit, and a re-run would delete it, so go to step 4. With no
+   file, check that the task still runs, since restarting the harness can end it without waking
+   you: `t3_background_wait` refuses the ID of a task that has ended, and registers one that still
+   runs, so clear that where step 3 wants none. If the task is gone, run the identical command
+   again. `lock_held` then means the old process outlived its task and can't wake you: stop the
+   process `lsof -t "$snap.lock"` prints, wait for it to exit, and run the command once more.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
    an error, so a resumed loop picks up where it left off:
    ```sh
@@ -134,7 +136,7 @@ running, one event wakes you twice.
 | `auth`             | If `error.forge` is `slack`, see [Slack authentication](#slack-authentication). Otherwise report the sign-in failure, refusal, or conflicting `gh` and `glab` tokens for the host          |
 | `cli_missing`      | Tell the user which of `gh`, `glab`, `git`, or `curl` is missing, or that `curl` is older than 8.3                                                                                         |
 | `condition_unfit`  | Every condition tests a field the target doesn't carry: `colour` on an issue or Slack thread, or `absent_ci`, `merge`, or `unresolved_threads` on anything but a PR or MR. Fix the command |
-| `lock_held`        | Another run owns this snapshot file. Wait for it, or use another file; the `.lock` file stays, so leave it                                                                                 |
+| `lock_held`        | Another run owns this snapshot file. If it's a lost run of your own, see step 5. Otherwise wait for it, or use another file; the `.lock` file stays, so leave it                           |
 | `poll_failed`      | The forge failed 10 calls in a row, once under `--timeout 0`, or once on Slack's `invalid_arguments`. Report it before starting another run                                                |
 | `snapshot_io`      | The snapshot file or its directory can't be read or written                                                                                                                                |
 | `target_not_found` | The target is wrong, gone, or not visible to the CLI's account                                                                                                                             |
