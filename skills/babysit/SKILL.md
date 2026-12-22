@@ -107,8 +107,9 @@ running, one event wakes you twice.
 
    **When you resume a loop whose last run never reported its exit**, check that its task still
    runs: restarting the harness can end it without waking you. If the harness no longer knows the
-   task, run the identical command again. `lock_held` then means the old process outlived its task
-   and can't wake you: stop that process, and run the command once more.
+   task, as when `t3_background_wait` refuses its ID, run the identical command again. `lock_held`
+   then means the old process outlived its task and can't wake you: stop that process, and run the
+   command once more.
 6. **Forget the snapshot file** when step 5 stops on a merge, a close, or your goal. Keep it after
    an error, so a resumed loop picks up where it left off:
    ```sh
