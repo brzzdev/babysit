@@ -233,8 +233,8 @@ What bites:
   poll saw it red with a job still pending. So read GitLab's status:
   `glab ci get --pipeline-id <id> --output json --jq .status`, adding `--repo <project URL>` outside
   the checkout. `manual` means nothing is running and someone must play a job, but hides any failure:
-  run the command once with `--timeout 0`, tell the user about the manual job and whether `colour` is
-  `red`, and go to step 6. On any other status, start the run. After `glab ci retry` or
+  run the recipe once with `--timeout 0` instead, tell the user about the manual job and whether
+  `colour` is `red`, and go to step 6. On any other status, start the run. After `glab ci retry` or
   `glab ci play`, wait 10 seconds before the check, since GitLab can take a moment to update the
   status.
 - **Nothing reports** a conflict clearing, or a job that isn't a deciding check finishing while
