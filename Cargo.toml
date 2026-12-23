@@ -1,6 +1,6 @@
 [package]
 name = "babysit"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 categories = ["command-line-utilities", "development-tools"]
 description = "Block until a pull request, merge request, issue, GitLab job or pipeline, or Slack thread does something an agent should act on"
