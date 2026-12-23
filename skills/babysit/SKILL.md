@@ -234,9 +234,9 @@ What bites:
   `glab ci get --pipeline-id <id> --output json --jq .status`, adding `--repo <project URL>` outside
   the checkout. `manual` means nothing is running and someone must play a job, but hides any failure:
   run the recipe once with `--timeout 0` instead, tell the user about the manual job and whether
-  `colour` is `red`, and go to step 6. On any other status, start the run. After `glab ci retry` or
-  `glab ci play`, wait 10 seconds before the check, since GitLab can take a moment to update the
-  status.
+  `colour` is `red`, and go to step 6. If that run's `colour` is `null` or missing, check the status
+  again instead. On any other status, start the run. After `glab ci retry` or `glab ci play`, wait
+  10 seconds before the check, since GitLab can take a moment to update the status.
 - **Nothing reports** a conflict clearing, or a job that isn't a deciding check finishing while
   other jobs decide, unless it was the last check pending on red CI. A GitLab `when: manual` job
   outside `rules:` is one: it defaults to `allow_failure: true`, while inside `rules:` it decides
