@@ -227,14 +227,19 @@ What bites:
   failure wakes nothing. Once no check is pending, deciding or not, `ci.finished` wakes and lists
   every failure. If none was pending as CI turned red, `ci.settled` already listed them all and no
   `ci.finished` follows.
-- **A pipeline needs a run of its own and a status check before each run.** Its `ci.finished` ends
-  the run for every target. And when it is red and waits on a manual job, the run may never end: the
-  pipeline stays `open`, and no `ci.finished` comes unless a poll saw it red with a job still
-  pending. So before you start the run, and again each time it times out, read GitLab's status:
-  `glab ci get --pipeline-id <id> --output json --jq .status`, adding `--repo <project URL>` outside
-  the checkout. `manual` means nothing is running and someone must play a job: tell the user, and
-  go to step 6. On any other status, start the run. After `glab ci retry` or `glab ci play`, wait
-  10 seconds before the check, since GitLab can take a moment to update the status.
+- **A pipeline needs a run of its own and a status check before each run**, a restart after a
+  timeout included. Its `ci.finished` ends the run for every target. And when it is red and waits on
+  a manual job, the run may never end: the pipeline stays `open`, and no `ci.finished` comes unless a
+  poll saw it red with a job still pending. So read GitLab's status and the deciding jobs that
+  failed, adding `--repo <project URL>` outside the checkout:
+  ```sh
+  glab ci get --pipeline-id <id> --output json \
+    --jq '.status, (.jobs[] | select(.status == "failed" and (.allow_failure | not)) | .name)'
+  ```
+  `manual` means nothing is running and someone must play a job: tell the user, naming any failed
+  jobs, and go to step 6. On any other status, start the run. After `glab ci retry` or
+  `glab ci play`, wait 10 seconds before the check, since GitLab can take a moment to update the
+  status.
 - **Nothing reports** a conflict clearing, or a job that isn't a deciding check finishing while
   other jobs decide, unless it was the last check pending on red CI. A GitLab `when: manual` job
   outside `rules:` is one: it defaults to `allow_failure: true`, while inside `rules:` it decides
