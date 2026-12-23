@@ -191,9 +191,9 @@ Starting sets:
 --until 'colour=green,red,amber' --until 'absent_ci=true' --until 'state=closed,merged' \
   --on 'state.*'
 
-# A GitLab job or pipeline until it finishes or needs someone; a `ci.finished` wake is that end too.
-# Start it after `glab ci retry` or `glab ci play`, not before: an unplayed manual job is already
-# amber. On a pipeline, add `--timeout 30m` and read its status first, as under "What bites"
+# A GitLab job or pipeline until it finishes or needs someone: stop on `met` or a `ci.finished`
+# wake. Start it after `glab ci retry` or `glab ci play`, not before: an unplayed manual job is
+# already amber. On a pipeline, add `--timeout 30m` and check its status, as "What bites" says
 --until 'state=closed' --until 'colour=amber' --on 'ci.finished'
 
 # A reply on an issue
@@ -224,13 +224,13 @@ What bites:
   failure wakes nothing. Once no check is pending, deciding or not, `ci.finished` wakes and lists
   every failure. If none was pending as CI turned red, `ci.settled` already listed them all and no
   `ci.finished` follows.
-- **A red pipeline that waits on a manual job can keep its run waiting forever.** It stays `open`,
-  and `ci.finished` needs an earlier poll that saw CI red with a job pending. None did if the
-  pipeline was already in that state on the first poll, or if the last job to finish turned it red.
-  Before you start the run, and each time it times out, read GitLab's own status:
+- **A red pipeline that waits on a manual job may never end its run.** It stays `open`, and no
+  `ci.finished` comes unless a poll saw CI red with a job still pending. babysit can't wake on that,
+  so read GitLab's status each time the run times out, and before you start it, except just after
+  `glab ci play`, when it can still say `manual` for a moment:
   `glab ci get --pipeline-id <id> --output json --jq .status`, adding `--repo <project URL>` outside
-  the checkout. `manual` means nothing is running and someone must play a job, so that is your goal
-  reached: go to step 6. Otherwise start the run.
+  the checkout. `manual` means nothing is running and someone must play a job: tell the user, and
+  go to step 6. On any other status, start the run.
 - **Nothing reports** a conflict clearing, or a job that isn't a deciding check finishing while
   other jobs decide, unless it was the last check pending on red CI. A GitLab `when: manual` job
   outside `rules:` is one: it defaults to `allow_failure: true`, while inside `rules:` it decides
@@ -240,7 +240,7 @@ What bites:
   `targets[].state` stays `open`, so stop on your goal.
 - **A retried job is a new job**, and its old URL stays failed: watch the URL `glab ci retry`
   prints. A played manual job keeps its URL, but reads amber until played, which meets
-  `colour=…amber` on the first poll: start the wait after `glab ci play`. A bridge's own status
+  `colour=amber` on the first poll: start the wait after `glab ci play`. A bridge's own status
   follows its downstream pipeline only under `strategy: depend`; watch that pipeline by its URL
   instead.
 - **On Slack, `@me` is the token's user** and a login is a Slack user id (`U…` or `W…`), or an
