@@ -193,7 +193,8 @@ Starting sets:
 
 # A GitLab job or pipeline until it finishes or needs someone: stop on `met` or a `ci.finished`
 # wake. Start it after `glab ci retry` or `glab ci play`, not before: an unplayed manual job is
-# already amber. On a pipeline, add `--timeout 30m` and check its status, as "What bites" says
+# already amber. Give each pipeline a run of its own, since its `ci.finished` ends the run for every
+# target, add `--timeout 30m`, and check its status as "What bites" says
 --until 'state=closed' --until 'colour=amber' --on 'ci.finished'
 
 # A reply on an issue
@@ -225,12 +226,12 @@ What bites:
   every failure. If none was pending as CI turned red, `ci.settled` already listed them all and no
   `ci.finished` follows.
 - **A red pipeline that waits on a manual job may never end its run.** It stays `open`, and no
-  `ci.finished` comes unless a poll saw CI red with a job still pending. babysit can't wake on that,
-  so read GitLab's status each time the run times out, and before you start it, except just after
-  `glab ci play`, when it can still say `manual` for a moment:
+  `ci.finished` comes unless a poll saw it red with a job still pending. Read GitLab's status before
+  you start the run and each time it times out:
   `glab ci get --pipeline-id <id> --output json --jq .status`, adding `--repo <project URL>` outside
   the checkout. `manual` means nothing is running and someone must play a job: tell the user, and
-  go to step 6. On any other status, start the run.
+  go to step 6. On any other status, start the run. Skip the check just after `glab ci play`, when
+  the status can still say `manual` for a moment.
 - **Nothing reports** a conflict clearing, or a job that isn't a deciding check finishing while
   other jobs decide, unless it was the last check pending on red CI. A GitLab `when: manual` job
   outside `rules:` is one: it defaults to `allow_failure: true`, while inside `rules:` it decides
