@@ -185,6 +185,7 @@ impl<E: Exec> Backend for GitLab<'_, E> {
     fn poll(
         &self,
         target: &Target,
+        _: Option<&Poll>,
         deadline: Option<SystemTime>,
     ) -> Result<(Poll, Hints), Failure> {
         let mut hints = Hints::default();
@@ -1281,7 +1282,9 @@ mod tests {
         calls: impl IntoIterator<Item = (String, Result<Output, exec::Error>)>,
     ) -> Result<Poll, Failure> {
         let exec = Script::new(calls);
-        GitLab::new(&exec).poll(target, None).map(|(poll, _)| poll)
+        GitLab::new(&exec)
+            .poll(target, None, None)
+            .map(|(poll, _)| poll)
     }
 
     /// The recorded poll, its merged-results pipeline sending it on to `commit`.
@@ -1585,7 +1588,7 @@ mod tests {
         let mut colours = Vec::new();
 
         for _ in 0..4 {
-            let (poll, _) = gitlab.poll(&target(), None).unwrap();
+            let (poll, _) = gitlab.poll(&target(), None, None).unwrap();
             colours.push(poll.ci.and_then(|ci| ci.colour()));
         }
 
@@ -1685,7 +1688,7 @@ mod tests {
             (commit_lookup("").0, Ok(Output::exited(1, missing))),
         ]);
 
-        let failure = GitLab::new(&exec).poll(&target(), None).unwrap_err();
+        let failure = GitLab::new(&exec).poll(&target(), None, None).unwrap_err();
 
         assert!(matches!(failure, Failure::Transient { .. }), "{failure:?}");
     }

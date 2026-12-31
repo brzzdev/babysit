@@ -16,8 +16,14 @@ pub trait Backend: Sync {
         reference: &Reference,
         deadline: Option<SystemTime>,
     ) -> Result<(Target, Hints), Failure>;
-    fn poll(&self, target: &Target, deadline: Option<SystemTime>)
-    -> Result<(Poll, Hints), Failure>;
+    /// The target's whole state. `known`, its last complete poll, may save fetching what hasn't
+    /// changed since, but one read from a snapshot carries no account ids.
+    fn poll(
+        &self,
+        target: &Target,
+        known: Option<&Poll>,
+        deadline: Option<SystemTime>,
+    ) -> Result<(Poll, Hints), Failure>;
     /// The account id of whoever the forge's CLI is signed in as on `host`.
     fn viewer(&self, host: &str, deadline: Option<SystemTime>) -> Result<(String, Hints), Failure>;
 }

@@ -1,4 +1,10 @@
-query ($id: ID!, $commentsAfter: String) {
+query (
+  $id: ID!
+  $comments: Boolean = true
+  $commentsAfter: String
+  $recent: Boolean = false
+  $recentAfter: String
+) {
   node(id: $id) {
     ... on Issue {
       state
@@ -19,7 +25,7 @@ query ($id: ID!, $commentsAfter: String) {
           }
         }
       }
-      comments(first: 100, after: $commentsAfter) {
+      comments(first: 100, after: $commentsAfter) @include(if: $comments) {
         pageInfo {
           hasNextPage
           endCursor
@@ -27,6 +33,21 @@ query ($id: ID!, $commentsAfter: String) {
         nodes {
           ...comment
         }
+      }
+      recent: comments(
+        first: 100
+        after: $recentAfter
+        orderBy: { field: UPDATED_AT, direction: DESC }
+      ) @include(if: $recent) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          updatedAt
+          ...comment
+        }
+        totalCount
       }
     }
   }

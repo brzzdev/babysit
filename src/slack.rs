@@ -153,6 +153,7 @@ impl<E: Exec> Backend for Slack<'_, E> {
     fn poll(
         &self,
         target: &Target,
+        _: Option<&Poll>,
         deadline: Option<SystemTime>,
     ) -> Result<(Poll, Hints), Failure> {
         let (channel, parent) = target
@@ -406,7 +407,7 @@ mod tests {
     fn poll_calls(calls: impl IntoIterator<Item = Call>) -> Result<Poll, Failure> {
         let exec = Script::new(calls);
         slack(&exec)
-            .poll(&target_of(PERMALINK), None)
+            .poll(&target_of(PERMALINK), None, None)
             .map(|(poll, _)| poll)
     }
 
@@ -776,7 +777,9 @@ mod tests {
             }),
         )]);
 
-        let failure = slack(&exec).poll(&target_of(PERMALINK), None).unwrap_err();
+        let failure = slack(&exec)
+            .poll(&target_of(PERMALINK), None, None)
+            .unwrap_err();
 
         assert_eq!(fatal_kind(&failure), ErrorKind::CliMissing);
     }
@@ -840,7 +843,7 @@ mod tests {
             token_set: false,
         };
 
-        let failure = unset.poll(&target_of(PERMALINK), None).unwrap_err();
+        let failure = unset.poll(&target_of(PERMALINK), None, None).unwrap_err();
 
         let envelope = serde_json::to_value(Envelope::from_failure(failure, PERMALINK)).unwrap();
         assert_eq!(envelope["outcome"], "error");

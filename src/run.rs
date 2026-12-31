@@ -483,7 +483,8 @@ impl<'a> Watch<'a> {
             &requests,
             |tracked| {
                 let backend = backends.of(tracked.target.forge);
-                backend.poll(&tracked.target, deadline)
+                let known = tracked.baseline().map(|baseline| &baseline.poll);
+                backend.poll(&tracked.target, known, deadline)
             },
             Schedule::polled,
             |tracked, poll, at| {
@@ -1145,7 +1146,12 @@ mod tests {
             Ok((target, hints))
         }
 
-        fn poll(&self, target: &Target, _: Option<SystemTime>) -> Result<(Poll, Hints), Failure> {
+        fn poll(
+            &self,
+            target: &Target,
+            _: Option<&Poll>,
+            _: Option<SystemTime>,
+        ) -> Result<(Poll, Hints), Failure> {
             self.log
                 .lock()
                 .unwrap()
