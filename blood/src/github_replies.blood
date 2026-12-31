@@ -1,5 +1,8 @@
 namespace babysit
 
+const GRAPHQL_NOT_FOUND: str = "NOT_FOUND"
+const GRAPHQL_RATE_LIMITED: str = "RATE_LIMITED"
+
 /// A pull request or issue as REST reports it; `pull_request` marks an issue that is one.
 @derive(std.Json)
 pub struct GitHub.RestTarget {
@@ -25,11 +28,11 @@ pub struct GitHub.Error {
 }
 
 pub fn GitHub.Error.is_missing_node(error: GitHub.Error) -> bool {
-    error.kind == .Some("NOT_FOUND") && error.path.len() == 1 && error.path[0].as_str() == .Some("node")
+    error.kind == .Some(GRAPHQL_NOT_FOUND) && error.path.len() == 1 && error.path[0].as_str() == .Some("node")
 }
 
 pub fn GitHub.Error.is_rate_limit(error: GitHub.Error) -> bool {
-    error.kind == .Some("RATE_LIMITED") || GitHub.names_secondary_limit(error.message)
+    error.kind == .Some(GRAPHQL_RATE_LIMITED) || GitHub.names_secondary_limit(error.message)
 }
 
 @derive(std.Json)

@@ -2,15 +2,18 @@ namespace babysit
 
 const ACTION_REQUIRED: str = "ACTION_REQUIRED"
 const BOT_SUFFIX: str = "[bot]"
-const GH_EXIT_AUTH: i32 = 4
 /// The rollup and status-context state of a required check that has not reported.
 const EXPECTED: str = "EXPECTED"
+const GH_EXIT_AUTH: i32 = 4
 const SECONDARY_RATE_LIMIT: str = "secondary rate limit"
 const STATUS_FORBIDDEN: u16 = 403
 const STATUS_GONE: u16 = 410
 const STATUS_NOT_FOUND: u16 = 404
 const STATUS_TOO_MANY_REQUESTS: u16 = 429
 const STATUS_UNAUTHORIZED: u16 = 401
+const X_POLL_INTERVAL: str = "x-poll-interval"
+const X_RATELIMIT_REMAINING: str = "x-ratelimit-remaining"
+const X_RATELIMIT_RESET: str = "x-ratelimit-reset"
 
 pub fn GitHub.resolve(host: str, kind: TargetKind, number: u64, project: str, deadline: Option<Time>) -> (Target, Hints) needs { Commands } fails { Failure } {
     // The issues endpoint answers for a pull request too, with its own URL and node id.
@@ -60,7 +63,7 @@ pub fn GitHub.viewer(host: str, deadline: Option<Time>) -> (str, Hints) needs { 
 /// The reply and its pacing, or the failure, classified from stdout before stderr.
 priv fn GitHub.call(args: Vec<str>, deadline: Option<Time>) -> (Response, Hints) needs { Commands } fails { Failure } {
     let output = run_cli(.GitHub, "gh", args, deadline)?
-    let reason = output.stderr.trim()
+    let reason = trimmed(output.stderr)
     if output.code == .Some(GH_EXIT_AUTH) {
         fail GitHub.fatal(.Auth, reason)
     }
@@ -218,23 +221,20 @@ priv fn GitHub.poll_pages(target: Target, deadline: Option<Time>, mut hints: Hin
         }
     }
     let required = GitHub.required_checks(classic, rules.nodes)
-    let poll = Poll {
+    let .Some(standing) = first else { fail GitHub.gone(target) }
+    let (state_changed_at, state_changed_by) = standing.change()
+    Poll {
         ci: GitHub.ci(rollup_state, checks.nodes, suites.nodes, required),
         comments: polled_comments,
         head: .Some(head),
+        merge: standing.merge(),
         reviews: polled_reviews,
-        state: .Open,
+        state: standing.state,
+        state_changed_at,
+        state_changed_by,
         threads: polled_threads,
         url: target.url.clone(),
     }
-    if first is .Some(standing) {
-        let (at, by) = standing.change()
-        poll.merge = standing.merge()
-        poll.state = standing.state
-        poll.state_changed_at = at
-        poll.state_changed_by = by
-    }
-    poll
 }
 
 /// Pages the issue's comments to their end.
@@ -318,11 +318,11 @@ priv fn GitHub.graphql<T: std.Json>(host: str, query: str, variables: Vec<str>, 
 
 priv fn GitHub.pacing(response: Response) -> Hints {
     let reset: Option<Time> = .None
-    if GitHub.quota_spent(response) && response.seconds("x-ratelimit-reset") is .Some(since_epoch) {
+    if GitHub.quota_spent(response) && response.seconds(X_RATELIMIT_RESET) is .Some(since_epoch) {
         reset = .Some(Time.from_unix(since_epoch))
     }
     Hints {
-        poll_interval: response.seconds("x-poll-interval"),
+        poll_interval: response.seconds(X_POLL_INTERVAL),
         reset,
         retry_after: response.seconds(RETRY_AFTER),
     }
@@ -338,7 +338,7 @@ priv fn GitHub.is_rate_limited(response: Response) -> bool {
 }
 
 priv fn GitHub.quota_spent(response: Response) -> bool {
-    response.header("x-ratelimit-remaining") == .Some("0")
+    response.header(X_RATELIMIT_REMAINING) == .Some("0")
 }
 
 priv fn GitHub.body_names_secondary_limit(body: str) -> bool {

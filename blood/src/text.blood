@@ -27,6 +27,23 @@ pub fn is_digits(s: str) -> bool {
     true
 }
 
+/// `s` without the Unicode whitespace around it.
+pub fn trimmed(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        let next = at + decoded.len
+        if !is_whitespace(decoded.c) {
+            from = std.num.min(from, at)
+            to = next
+        }
+        at = next
+    }
+    if to == 0 { "" } else { s[from..to].clone() }
+}
+
 /// Unicode's `White_Space` property, where `std.text` knows only ASCII's.
 pub fn is_whitespace(char: u32) -> bool {
     if char < 128 {

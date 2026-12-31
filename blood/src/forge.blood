@@ -116,7 +116,7 @@ pub fn run_cli(forge: Forge, cli: str, args: Vec<str>, deadline: Option<Time>) -
         },
     }
     if output.code == .Some(EXIT_NOT_FOUND) {
-        fail Failure.fatal(forge, .CliMissing, output.stderr.trim())
+        fail Failure.fatal(forge, .CliMissing, trimmed(output.stderr))
     }
     output
 }

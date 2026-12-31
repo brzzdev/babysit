@@ -4,7 +4,7 @@ namespace babysit
 const FILE_MODE: u32 = 0o666
 const VERSION: u64 = 1
 
-/// The caller-owned file of baselines, held under a [[SnapshotLock]] while in use.
+/// The caller-owned file of baselines, held under its lock while in use.
 pub struct SnapshotFile {
     priv path: str
     /// In order of their keys.
@@ -352,9 +352,23 @@ priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
     if metadata(a) is .Some(x) && metadata(b) is .Some(y) {
         return x.file_id() == y.file_id()
     }
-    let named_a = std.path.file_name(a) catch { NotFound { .. } => return a == b }
-    let named_b = std.path.file_name(b) catch { NotFound { .. } => return a == b }
-    a == b || named_a == named_b && are_same_directory(directory_of(a), directory_of(b))
+    let tidy_a = tidied(a)
+    let tidy_b = tidied(b)
+    let named_a = std.path.file_name(tidy_a) catch { NotFound { .. } => return tidy_a == tidy_b }
+    let named_b = std.path.file_name(tidy_b) catch { NotFound { .. } => return tidy_a == tidy_b }
+    tidy_a == tidy_b || named_a == named_b && are_same_directory(directory_of(tidy_a), directory_of(tidy_b))
+}
+
+/// `path` without the empty and `.` components that lead nowhere, keeping a leading `.`.
+priv fn tidied(path: str) -> str {
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        let is_first = kept.is_empty()
+        if is_first || !part.is_empty() && part != "." {
+            kept.push(part.clone())
+        }
+    }
+    if kept.len() == 1 && path.starts_with("/") { "/" } else { std.text.join(kept, "/") }
 }
 
 priv fn are_same_directory(a: str, b: str) -> bool needs { std.sys.Fs } {

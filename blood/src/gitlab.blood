@@ -11,6 +11,9 @@ const PIPELINE_CHECK: str = "pipeline"
 const PIPELINE_GID: str = "gid://gitlab/Ci::Pipeline/"
 /// Joins a pipeline target's global id to its iid in its forge id.
 const PIPELINE_IID: str = "?iid="
+const RATELIMIT_NAME: str = "ratelimit-name"
+const RATELIMIT_REMAINING: str = "ratelimit-remaining"
+const RATELIMIT_RESET: str = "ratelimit-reset"
 /// The rate limit GitLab applies to a request it took as anonymous.
 const UNAUTHENTICATED: str = "throttle_unauthenticated_api"
 
@@ -71,16 +74,16 @@ pub fn GitLab.viewer(host: str, deadline: Option<Time>) -> (str, Hints) needs { 
 /// The reply and its pacing, or the failure, classified from stdout before stderr.
 priv fn GitLab.call(args: Vec<str>, deadline: Option<Time>) -> (Response, Hints) needs { Commands } fails { Failure } {
     let output = run_cli(.GitLab, "glab", args, deadline)?
-    let reason = output.stderr.trim()
+    let reason = trimmed(output.stderr)
     let .Some(response) = Response.parse(output.stdout) else {
         fail GitLab.transient("glab printed no HTTP reply: $reason")
     }
-    if response.header("ratelimit-name") == .Some(UNAUTHENTICATED) {
+    if response.header(RATELIMIT_NAME) == .Some(UNAUTHENTICATED) {
         fail GitLab.fatal(.Auth, "GitLab took glab's request as anonymous; log in with `glab auth login`")
     }
-    let quota_spent = response.header("ratelimit-remaining") == .Some("0")
+    let quota_spent = response.header(RATELIMIT_REMAINING) == .Some("0")
     let reset: Option<Time> = .None
-    if quota_spent && response.seconds("ratelimit-reset") is .Some(since_epoch) {
+    if quota_spent && response.seconds(RATELIMIT_RESET) is .Some(since_epoch) {
         reset = .Some(Time.from_unix(since_epoch))
     }
     let hints = Hints { reset, retry_after: response.seconds(RETRY_AFTER) }
@@ -274,8 +277,7 @@ priv fn GitLab.poll_pages(target: Target, deadline: Option<Time>, mut hints: Hin
             "REVIEWED" => .Commented,
             _ => continue,
         }
-        let user = GitLab.User { bot: reviewer.bot, id: reviewer.id.clone(), username: reviewer.username.clone() }
-        reviews.push(GitLab.reviewer_standing(target, user.account(), state))
+        reviews.push(GitLab.reviewer_standing(target, reviewer.user.account(), state))
     }
     let (state_changed_at, state_changed_by) = page.change()
     Poll {

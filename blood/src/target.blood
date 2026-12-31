@@ -82,7 +82,7 @@ priv fn Locator.claim(mut l: Locator, authority: str) -> Claim needs { Commands 
 
 priv fn holds_token(cli: str, args: Vec<str>, deadline: Option<Time>) -> bool needs { Commands } fails { LocateError } {
     let .Some(output) = run_local(cli, args, deadline)? else { return false }
-    output.code == .Some(0) && !output.stdout.trim().is_empty()
+    output.code == .Some(0) && !trimmed(output.stdout).is_empty()
 }
 
 /// The project `gh pr view` or `glab mr view` would use: the default its CLI recorded, else the

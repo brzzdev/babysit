@@ -380,7 +380,11 @@ def file_scenarios() -> Iterator[Scenario]:
     yield one("--out on a snapshot failure", [*RUN, *out], replies, files={SNAPSHOT: "{", "out.json": "old"})
     for path in (SNAPSHOT, f"./{SNAPSHOT}", f"{SNAPSHOT}.lock", f"{SNAPSHOT}.tmp", "/dev/null", ".", "no/such/dir/out"):
         yield one(f"--out {path}", [*RUN, "--out", path, GITHUB_PR], replies)
-    for snapshot, path in (("dir/seen", "DIR/seen"), ("dir/seen", "DIR/seen.lock"), ("dir/seen", "DIR/seen.tmp"), ("dir/out.tmp", "DIR/out"), ("dir/seen", "dir/../dir/seen")):
+    aliases = [
+        ("a", "a.lock/."), ("a", "a.tmp/."), ("a.tmp/.", "a"), ("dir/out.tmp", "DIR/out"), ("dir/seen", "DIR/seen"), ("dir/seen", "DIR/seen.lock"),
+        ("dir/seen", "DIR/seen.tmp"), ("dir/seen", "dir/../dir/seen"), ("no/seen", "no/./seen"), ("no/seen", "no/other"), ("no/seen", "no//seen"),
+    ]  # fmt: skip
+    for snapshot, path in aliases:
         args = ["--snapshot", snapshot, "--out", path, "--timeout", "0", GITHUB_PR]
         yield one(f"--out {path} beside --snapshot {snapshot}", args, replies, directories=("dir",))
     yield one("--out linked to the snapshot", [*RUN, *out], replies, files={SNAPSHOT: "{}"}, links={"out.json": SNAPSHOT})
@@ -512,6 +516,7 @@ def failure_scenarios() -> Iterator[Scenario]:
     outs = [
         b"", b"garbage", b"HTTP/2.0 200 OK\r\n", b"HTTP/2.0 200 OK\r\n\r\n", b"HTTP/2.0 200 OK\r\n\r\n{", b"HTTP/2.0 204\r\n\r\n",
         b"HTTP/2.0 500 Oops\r\nretry-after: 7\r\n\r\n{}", b"HTTP/2.0 429 Slow\r\nRetry-After: 90\r\n\r\n{}", b"HTTP/2.0 403 No\r\n\r\n{}",
+        b"HTTP/2.0 500 Oops\r\nretry-after: +7\r\n\r\n{}", "HTTP/2.0 500 Oops\r\nretry-after:\u00a07\r\n\r\n{}".encode(),
         b"HTTP/2.0 403 No\r\n\r\n{\"message\":\"You have exceeded a Secondary Rate Limit\"}", b"HTTP/2.0 401 No\r\n\r\n{}", b"HTTP/2.0 410 Gone\r\n\r\n{}",
         b"HTTP/2.0 abc\r\n\r\n{}", b"HTTP/2.0 200 OK\r\n\r\n{\"data\":null}", b"HTTP/2.0 200 OK\r\n\r\n{\"data\":null,\"errors\":[{\"message\":\"Bad\"}]}",
         b"HTTP/2.0 200 OK\nX: y\n\n{\"ok\":false,\"error\":\"ratelimited\"}", b"HTTP/2.0 200 OK\r\n\r\n{\"ok\":false,\"error\":\"invalid_arguments\"}",
@@ -519,7 +524,7 @@ def failure_scenarios() -> Iterator[Scenario]:
     ]  # fmt: skip
     for code in (0, 1, 2, 4, 127):
         for out in outs:
-            reply = Reply(out, code, err="  it broke\n")
+            reply = Reply(out, code, err="\u00a0 it broke\u2003\n")
             yield one(f"github resolve {code} {out!r}", [*RUN, GITHUB_PR], [reply])
             yield one(f"github poll {code} {out!r}", [*RUN, GITHUB_PR], [fixture("github/resolve"), reply])
             yield one(f"gitlab resolve {code} {out!r}", [*RUN, GITLAB_MR], [reply])

@@ -254,8 +254,7 @@ priv fn comment_events(baseline: Poll, poll: Poll) -> Vec<Event> {
         }
     }
     for thread in poll.threads {
-        for i in 0..thread.comments.len() {
-            let comment = thread.comments[i].clone()
+        for comment in thread.comments {
             let .Some(body) = threaded_body(baseline, thread, comment.id) else {
                 events.push(thread_comment(thread, comment, comment == thread.comments[0]))
                 continue

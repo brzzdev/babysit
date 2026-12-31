@@ -1,5 +1,10 @@
 namespace babysit
 
+const CHECK_FAILED: str = "FAILED"
+const CHECK_NEED_REBASE: str = "NEED_REBASE"
+const MERGED_RESULT: str = "MERGED_RESULT"
+const MERGE_TRAIN: str = "MERGE_TRAIN"
+
 @derive(std.Json)
 pub struct GitLab.Commit {
     parent_ids: Vec<str>
@@ -145,7 +150,7 @@ pub fn GitLab.MergeRequestPage.merge(page: GitLab.MergeRequestPage) -> Option<Me
     // GitLab's rebase check, unlike `shouldBeRebased`, stands aside where the project rebases at
     // merge time.
     let needs_rebase = page.mergeability_checks.any { check =>
-        check.identifier == "NEED_REBASE" && check.status == "FAILED"
+        check.identifier == CHECK_NEED_REBASE && check.status == CHECK_FAILED
     }
     if needs_rebase { .Some(.Behind) } else { .Some(.Clean) }
 }
@@ -184,7 +189,7 @@ pub struct GitLab.Pipeline {
 /// Whether GitLab ran the pipeline on a merge commit rather than on the head itself.
 pub fn GitLab.Pipeline.is_merged(pipeline: GitLab.Pipeline) -> bool {
     let event = pipeline.merge_request_event_type
-    event == .Some("MERGED_RESULT") || event == .Some("MERGE_TRAIN")
+    event == .Some(MERGED_RESULT) || event == .Some(MERGE_TRAIN)
 }
 
 pub fn GitLab.Pipeline.newest_job_id(pipeline: GitLab.Pipeline) -> Option<str> {
@@ -257,10 +262,9 @@ pub struct GitLab.NotePosition {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct GitLab.Reviewer {
-    bot: bool
-    id: str
     merge_request_interaction: Option<GitLab.Interaction>
-    username: str
+    @std.Json(flatten)
+    user: GitLab.User
 }
 
 @derive(std.Json)

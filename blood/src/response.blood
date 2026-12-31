@@ -20,7 +20,8 @@ pub fn Response.is_success(r: Response) -> bool {
 
 /// The header `name` as whole seconds, which `u32` keeps from overflowing the clock.
 pub fn Response.seconds(r: Response, name: str) -> Option<u64> {
-    let value = r.header(name)?
+    let given = r.header(name)?
+    let value = without_prefix(given, "+") ?? given
     if !is_digits(value) {
         return .None
     }
@@ -55,7 +56,7 @@ pub fn Response.parse(stdout: str) -> Option<Response> {
             return .Some(Response { body: stdout[at..].clone(), headers, status })
         }
         if cut(line, ":") is .Some(pair) {
-            headers.push(Header { name: pair.0.clone(), value: pair.1.trim() })
+            headers.push(Header { name: pair.0.clone(), value: trimmed(pair.1) })
         }
     }
     .None

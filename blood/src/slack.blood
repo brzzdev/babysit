@@ -1,19 +1,5 @@
 namespace babysit
 
-const SLACK_AUTH_ERRORS: [str; 12] = [
-    "access_denied",
-    "account_inactive",
-    "ekm_access_denied",
-    "enterprise_is_restricted",
-    "invalid_auth",
-    "missing_scope",
-    "no_permission",
-    "not_allowed_token_type",
-    "not_authed",
-    "team_access_not_granted",
-    "token_expired",
-    "token_revoked",
-]
 /// What curl exits with when it can't start a call, as for an option older than it is.
 const CURL_FAILED_INIT: i32 = 2
 /// curl's flags for every call. curl reads the token from the environment itself, so it never
@@ -31,9 +17,25 @@ const CURL_FLAGS: [str; 10] = [
     "--expand-header",
     "Authorization: Bearer {{BABYSIT_SLACK_TOKEN}}",
 ]
+const SLACK_AUTH_ERRORS: [str; 12] = [
+    "access_denied",
+    "account_inactive",
+    "ekm_access_denied",
+    "enterprise_is_restricted",
+    "invalid_auth",
+    "missing_scope",
+    "no_permission",
+    "not_allowed_token_type",
+    "not_authed",
+    "team_access_not_granted",
+    "token_expired",
+    "token_revoked",
+]
+const SLACK_INVALID_ARGUMENTS: str = "invalid_arguments"
 const SLACK_NOT_FOUND_ERRORS: [str; 2] = ["channel_not_found", "thread_not_found"]
 /// The most messages `conversations.replies` returns in one page.
 const SLACK_PAGE_LIMIT: str = "1000"
+const SLACK_RATE_LIMITED: str = "ratelimited"
 const STATUS_OK: u16 = 200
 /// What Slack leaves of a deleted parent that still has replies.
 const SUBTYPE_TOMBSTONE: str = "tombstone"
@@ -103,7 +105,7 @@ priv fn Slack.call<T: std.Json>(host: str, method: str, parameters: Vec<str>, de
     }
     args.push("https://$host/api/$method")
     let output = run_cli(.Slack, "curl", args, deadline)?
-    let reason = output.stderr.trim()
+    let reason = trimmed(output.stderr)
     if output.code == .Some(CURL_FAILED_INIT) {
         fail Slack.fatal(.CliMissing, "curl couldn't start the call; babysit needs curl 8.3 or later: $reason")
     }
@@ -178,7 +180,7 @@ priv fn Slack.time(ts: str) -> str {
 
 /// The failure a Web API `error` names.
 priv fn Slack.refused(error: str, hints: Hints) -> Failure {
-    if error == "ratelimited" {
+    if error == SLACK_RATE_LIMITED {
         return .RateLimited { forge: .Slack, hints }
     }
     if (SLACK_AUTH_ERRORS.any { known => known == error }) {
@@ -188,7 +190,7 @@ priv fn Slack.refused(error: str, hints: Hints) -> Failure {
         return Slack.fatal(.TargetNotFound, "not found or not visible to $TOKEN_VARIABLE's user: $error")
     }
     let message = "Slack answered $error"
-    if error == "invalid_arguments" {
+    if error == SLACK_INVALID_ARGUMENTS {
         return Slack.fatal(.PollFailed, message)
     }
     Failure.paced(Slack.transient(message), hints)

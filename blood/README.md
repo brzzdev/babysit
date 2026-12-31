@@ -35,13 +35,17 @@ document.
 ## Known differences
 
 - **Help and usage errors have no colour.** Rust's `clap` styles them on a terminal.
+- **Control characters in a usage error are kept.** Rust strips them when stderr isn't a terminal.
 - **JSON errors are worded differently**, after `unreadable reply from …:` and
   `… is not a babysit snapshot file:`.
-- **Some malformed JSON is read differently.** The port refuses an array where an object belongs, a
-  number for a `__typename`, and, in a snapshot file, a thread's `line` or `path` of the wrong type,
-  which Rust's `serde` reads. It reads an unpaired surrogate in a forge's reply as U+FFFD, where Rust
-  refuses the reply. `forget` deletes a file whose numbers overflow a double, or that nests 126 levels
-  deep, where Rust refuses it. No forge sends any of these, and babysit saves none.
+- **Some malformed JSON is read differently.** No forge sends any of it, and babysit saves none.
+  - The port refuses some that Rust's `serde` reads: an array where an object belongs, and a number for
+    a `__typename`. In a snapshot file, it also refuses a thread's `line` or `path` of the wrong type,
+    an enum's value spelled as an object, and an unpaired surrogate or 128 levels of nesting in an
+    unknown field.
+  - It reads some that Rust refuses: an unpaired surrogate in a forge's reply, as U+FFFD, and, in some
+    unknown fields of one, a number that overflows a double. `forget` deletes a file with such a number,
+    or one that nests 126 levels deep.
 - **Paths must be UTF-8.** The port refuses any other as a usage error, where Rust passes it to the file
   system. With `CLICOLOR_FORCE` or `GH_FORCE_TTY` set, it also keeps environment variables that aren't
   UTF-8 from the CLIs it runs.
