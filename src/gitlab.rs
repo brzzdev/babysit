@@ -1566,7 +1566,9 @@ mod tests {
         let commit = include_str!("gitlab/fixtures/commit.http");
         let first = include_str!("gitlab/fixtures/poll.http");
         let pushed = first.replace(HEAD, NEW_HEAD);
-        let rerun = pushed.replace(MERGE_SHA, NEW_MERGE_SHA);
+        let rerun = pushed
+            .replace("Ci::Pipeline/2967491026", "Ci::Pipeline/2967491027")
+            .replace(MERGE_SHA, NEW_MERGE_SHA);
         let (lookup, _) = commit_lookup("");
         let exec = Script::new([
             graphql("", first),
