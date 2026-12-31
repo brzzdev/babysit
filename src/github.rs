@@ -41,9 +41,7 @@ const POLL_QUERY: &str = concat!(
     include_str!("github/fragments.graphql"),
     include_str!("github/thread_fragments.graphql"),
 );
-/// How far before the newest known comment a recent-comments fetch reaches back. The poll that saw
-/// that comment could have missed an earlier change: one made while it paged, not yet replicated,
-/// or, as in 2019, stamped seven hours early.
+/// How far before the newest known comment to look for changes the poll that saw it missed.
 const RECENT_OVERLAP: Duration = Duration::from_hours(24);
 const SECONDARY_RATE_LIMIT: &str = "secondary rate limit";
 const STATUS_FORBIDDEN: u16 = 403;
@@ -407,6 +405,8 @@ enum Comments<'a> {
         known: &'a [Comment],
         pages: Paged<RecentNode>,
         since: String,
+        /// The count on the pages so far.
+        total: Option<usize>,
     },
     Walked(Paged<CommentNode>),
 }
@@ -421,6 +421,7 @@ impl<'a> Comments<'a> {
             known,
             pages: Paged::new(Forge::GitHub, "recent"),
             since,
+            total: None,
         })
     }
 
@@ -453,19 +454,26 @@ impl<'a> Comments<'a> {
         walked: Option<Connection<CommentNode>>,
         recent: Option<RecentPage>,
     ) -> Result<(), Failure> {
-        let (known, pages, since) = match self {
+        let (known, pages, since, total) = match self {
             Self::Merged(_) => return Ok(()),
             Self::Recent {
                 known,
                 pages,
                 since,
-            } => (known, pages, since),
+                total,
+            } => (known, pages, since, total),
             Self::Walked(pages) => return pages.take(walked),
         };
-        let (connection, total) = recent
+        let (connection, count) = recent
             .map(|page| (page.connection, page.total_count))
             .unzip();
         pages.take(connection)?;
+        // A comment posted between pages can hide an earlier deletion from the last page's count.
+        if total.is_some() && *total != count {
+            *self = Self::walk();
+            return Ok(());
+        }
+        *total = count;
         let overlaps = pages
             .nodes
             .last()
@@ -475,7 +483,7 @@ impl<'a> Comments<'a> {
         }
         let recent = mem::take(&mut pages.nodes);
         *self = merge(known, recent)
-            .filter(|merged| Some(merged.len()) == total)
+            .filter(|merged| Some(merged.len()) == count)
             .map_or_else(Self::walk, Self::Merged);
         Ok(())
     }
@@ -500,18 +508,15 @@ fn recent_since(known: &[Comment]) -> Option<String> {
     Some(rfc3339(since))
 }
 
-/// `known` with each `recent` comment added or replaced, in the order GitHub walks them: by
-/// creation time, then id. `None` where an id isn't a number.
+/// `known` with each `recent` comment added or replaced, in the order GitHub walks them: by id,
+/// since imported comments keep their original dates. `None` where an id isn't a number.
 fn merge(known: &[Comment], recent: Vec<RecentNode>) -> Option<Vec<Comment>> {
     let recent = recent.into_iter().map(|node| Comment::from(node.comment));
     let merged: Option<BTreeMap<_, _>> = known
         .iter()
         .cloned()
         .chain(recent)
-        .map(|comment| {
-            let id: u64 = comment.id.parse().ok()?;
-            Some(((comment.at.clone(), id), comment))
-        })
+        .map(|comment| Some((comment.id.parse::<u64>().ok()?, comment)))
         .collect();
     merged.map(|merged| merged.into_values().collect())
 }
@@ -1723,21 +1728,32 @@ mod tests {
         );
     }
 
-    /// A poll that saw 101 comments, the newest of them at 19:00 on 20 October.
+    /// Comments 1000 to 1100, posted an hour apart, the last at 19:00 on 20 October.
     fn past_a_page() -> Poll {
-        let ids: Vec<_> = (1000..=1100).map(|id| id.to_string()).collect();
-        forge::poll(&ids.iter().map(String::as_str).collect::<Vec<_>>())
+        let comments = (1000..=1100).map(|id| Comment {
+            at: posted_at(id),
+            ..forge::comment(&id.to_string())
+        });
+        Poll {
+            comments: comments.collect(),
+            ..forge::poll(&[])
+        }
     }
 
-    fn updated(id: &str, body: &str, updated_at: &str) -> Value {
+    fn posted_at(id: u64) -> String {
+        let first = parse_rfc3339("2026-10-16T15:00:00Z").unwrap();
+        rfc3339(first + Duration::from_hours(id - 1000))
+    }
+
+    fn unedited(id: u64) -> Value {
         json!({
             "author": { "__typename": "User", "id": BRZZDEV_ID, "login": "brzzdev" },
-            "body": body,
-            "createdAt": "2026-10-20T19:00:00Z",
+            "body": format!("comment {id}"),
+            "createdAt": posted_at(id),
             "editor": null,
-            "fullDatabaseId": id,
+            "fullDatabaseId": id.to_string(),
             "lastEditedAt": null,
-            "updatedAt": updated_at,
+            "updatedAt": posted_at(id),
             "url": format!("https://github.com/brzzdev/babysit/issues/9#issuecomment-{id}"),
         })
     }
@@ -1760,12 +1776,19 @@ mod tests {
     #[test]
     fn an_edit_to_the_oldest_comment_is_merged_from_the_recently_updated_ones() {
         let known = past_a_page();
+        let mut edited = unedited(1000);
+        edited["body"] = "edited".into();
+        edited["editor"] = edited["author"].clone();
+        edited["lastEditedAt"] = "2026-10-19T19:30:00Z".into();
+        edited["updatedAt"] = "2026-10-19T19:30:00Z".into();
+        let mut overlap: Vec<_> = (1077..1090).rev().map(unedited).collect();
+        overlap.extend([edited, unedited(1076), unedited(1075)]);
         let exec = Script::new([
             issue_page(
                 " -F comments=false -F recent=true",
                 "recent",
                 &json!({
-                    "nodes": [updated("1100", "comment 1100", "2026-10-20T18:00:00Z")],
+                    "nodes": (1090..=1100).rev().map(unedited).collect::<Vec<_>>(),
                     "pageInfo": { "endCursor": "RECENT_1", "hasNextPage": true },
                     "totalCount": 101,
                 }),
@@ -1774,10 +1797,7 @@ mod tests {
                 " -F comments=false -F recent=true -f recentAfter=RECENT_1",
                 "recent",
                 &json!({
-                    "nodes": [
-                        updated("1000", "edited", "2026-10-19T19:00:00Z"),
-                        updated("1001", "comment 1001", "2026-10-19T18:59:59Z"),
-                    ],
+                    "nodes": overlap,
                     "pageInfo": { "endCursor": "RECENT_2", "hasNextPage": true },
                     "totalCount": 101,
                 }),
@@ -1794,18 +1814,18 @@ mod tests {
         let mut expected = bodies(&known);
         expected[0] = "edited".to_owned();
         assert_eq!(bodies(&poll), expected);
-        assert_eq!(poll.comments[0].actor, Some(brzzdev()));
+        assert_eq!(poll.comments[0].editor, Some(brzzdev()));
     }
 
     #[test]
     fn a_comment_count_the_recent_ones_do_not_explain_walks_every_comment() {
-        let created = updated("1101", "created", "2026-10-20T19:05:00Z");
+        let after_a_deletion = 1001..=1101;
         let exec = Script::new([
             issue_page(
                 " -F comments=false -F recent=true",
                 "recent",
                 &json!({
-                    "nodes": [created, updated("1100", "comment 1100", "2026-10-19T18:59:59Z")],
+                    "nodes": (1075..=1101).rev().map(unedited).collect::<Vec<_>>(),
                     "pageInfo": { "endCursor": "RECENT_1", "hasNextPage": true },
                     "totalCount": 101,
                 }),
@@ -1814,7 +1834,7 @@ mod tests {
                 "",
                 "comments",
                 &json!({
-                    "nodes": [updated("1000", "comment 1000", "2026-10-01T00:00:00Z"), created],
+                    "nodes": after_a_deletion.clone().map(unedited).collect::<Vec<_>>(),
                     "pageInfo": { "endCursor": "WALK_1", "hasNextPage": false },
                 }),
             ),
@@ -1823,8 +1843,8 @@ mod tests {
         let polled = GitHub::new(&exec).poll(&issue(), Some(&past_a_page()), None);
 
         let (poll, _) = polled.unwrap();
-        let ids: Vec<_> = poll.comments.iter().map(|comment| &comment.id).collect();
-        assert_eq!(ids, ["1000", "1101"]);
+        let ids = poll.comments.iter().map(|comment| comment.id.clone());
+        assert!(ids.eq(after_a_deletion.map(|id| id.to_string())));
     }
 
     #[test]

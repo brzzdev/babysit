@@ -17,7 +17,7 @@ pub trait Backend: Sync {
         deadline: Option<SystemTime>,
     ) -> Result<(Target, Hints), Failure>;
     /// The target's whole state. `known`, its last complete poll, may save fetching what hasn't
-    /// changed since, but one read from a snapshot carries no account ids.
+    /// changed since.
     fn poll(
         &self,
         target: &Target,
