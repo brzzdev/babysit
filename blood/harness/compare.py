@@ -72,9 +72,6 @@ def fixtures(forge: str, prefix: str) -> list[str]:
     return sorted(f"{forge}/{path.stem}" for path in (FIXTURES / forge / "fixtures").glob(f"{prefix}*.http"))
 
 
-# --- Scenarios -----------------------------------------------------------------------------------
-
-
 def argument_scenarios() -> Iterator[Scenario]:
     url = GITHUB_PR
     lines = [
@@ -238,8 +235,6 @@ def flag_scenarios(baselines: Baselines) -> Iterator[Scenario]:
         yield one(f"issue --until {condition!r}", [*RUN, "--until", condition, issue], resolve_issue + issue_polls["github/issue_poll"])
 
 
-# --- Mutations -----------------------------------------------------------------------------------
-
 REPLACEMENTS = [None, "OTHER", 0, []]
 # A mistyped position, which Rust reads as a thread without one and Blood refuses.
 LENIENT_POSITION = re.compile(r"threads\.\d+\.(line ('OTHER'|\[\])|path (0|\[\]))$")
@@ -372,9 +367,6 @@ def snapshot_scenarios(baselines: Baselines) -> Iterator[Scenario]:
         yield one(f"snapshot {text!r} read", [*RUN, GITHUB_PR], [fixture("github/resolve"), fixture("github/poll")], files={SNAPSHOT: text})
 
 
-# --- Files, checkouts, and pacing ----------------------------------------------------------------
-
-
 def file_scenarios() -> Iterator[Scenario]:
     replies = [fixture("github/resolve"), fixture("github/poll")]
     red = [fixture("github/resolve"), fixture("github/poll_red")]
@@ -475,9 +467,9 @@ def target_scenarios() -> Iterator[Scenario]:
     empty_page = sealed(slack_head, slack_page | {"messages": []})
     yield one("a Slack thread whose first page is empty", [*RUN, SLACK_THREAD], [empty_page, fixture("slack/poll_page_1"), fixture("slack/poll_page_2")])
     gitlab, gitlab_poll = fixture("gitlab/resolve"), fixture("gitlab/poll")
-    slack = fixture("slack/poll")
-    yield one("three forges", [*RUN, GITHUB_PR, GITLAB_MR, SLACK_THREAD], [resolve, gitlab, poll, gitlab_poll, slack])
-    yield one("three forges as @me", [*RUN, "--on", "actor=@me", GITHUB_PR, GITLAB_MR, SLACK_THREAD], [resolve, gitlab, fixture("github/viewer"), fixture("gitlab/viewer"), fixture("slack/viewer"), poll, gitlab_poll, slack])
+    commit, slack = fixture("gitlab/commit"), fixture("slack/poll")
+    yield one("three forges", [*RUN, GITHUB_PR, GITLAB_MR, SLACK_THREAD], [resolve, gitlab, poll, gitlab_poll, commit, slack])
+    yield one("three forges as @me", [*RUN, "--on", "actor=@me", GITHUB_PR, GITLAB_MR, SLACK_THREAD], [resolve, gitlab, fixture("github/viewer"), fixture("gitlab/viewer"), fixture("slack/viewer"), poll, gitlab_poll, commit, slack])
     yield one("one target twice", [*RUN, GITHUB_PR, GITHUB_PR], [resolve, resolve, poll])
     for name in fixtures("github", "resolve"):
         for number in ("pull/15", "issues/15"):
@@ -485,7 +477,7 @@ def target_scenarios() -> Iterator[Scenario]:
             yield one(f"{number} answered by {name}", [*RUN, url], [fixture(name), poll])
     for name in fixtures("gitlab", "resolve"):
         for url in (GITLAB_MR, GITLAB_ISSUE, GITLAB_PIPELINE):
-            yield one(f"{url} answered by {name}", [*RUN, url], [fixture(name), gitlab_poll])
+            yield one(f"{url} answered by {name}", [*RUN, url], [fixture(name), gitlab_poll, commit])
     yield one("a redirect to another host", [*RUN, "https://ghe.example.com/o/r/pull/1"], [resolve, poll])
     for number, event in ((1, "pull_request"), (-1, "pull_request"), (1, "push")):
         yield one(f"a green run {number} from a red one, on {event}", [*RUN, "--until", "colour=green", GITHUB_PR], [resolve, rerun(number, event)])
@@ -498,7 +490,7 @@ def target_scenarios() -> Iterator[Scenario]:
     yield one("a forced terminal", [*RUN, GITHUB_PR], [resolve, poll], env=forced)
     two_and_gitlab = [GITHUB_PR, "https://github.com/brzzdev/babysit/pull/16", GITLAB_MR]
     other = Reply(resolve.out.replace(b"/pull/15", b"/pull/16").replace(b"PR_kwDOVQ0d8c8AAAABJm7W-Q", b"PR_other"))
-    replies = [resolve, other, gitlab, fixture("github/viewer"), fixture("gitlab/viewer"), poll, poll, gitlab_poll, fixture("gitlab/commit")]
+    replies = [resolve, other, gitlab, fixture("github/viewer"), fixture("gitlab/viewer"), poll, poll, gitlab_poll, commit]
     yield one("two of one forge and another as @me", [*RUN, "--on", "actor=@me", *two_and_gitlab], replies)
     pipeline = fixture("gitlab/resolve_pipeline")
     running, finished = [pipeline_page("RUNNING", True), pipeline_page("RUNNING", False)], pipeline_page("SUCCESS", False)
@@ -564,7 +556,7 @@ def checkout_scenarios() -> Iterator[Scenario]:
     for name, remotes, config, claims in layouts:
         for given in ("#15", "!15"):
             for forge in ("github", "gitlab"):
-                replies = [*claims, fixture(f"{forge}/resolve"), fixture(f"{forge}/poll")]
+                replies = [*claims, fixture(f"{forge}/resolve"), fixture(f"{forge}/poll"), fixture("gitlab/commit")]
                 yield one(f"{given} in {name}, {forge} answering", [*RUN, given], replies, remotes=remotes, git_config=config)
     yield one("#15 outside a checkout", [*RUN, "#15"])
 
@@ -590,9 +582,6 @@ def paced_scenarios() -> Iterator[Scenario]:
     yield one("a reply from a child the CLI left running", [*waits, "8s", "--until", "colour=red", GITHUB_PR], [resolve, replace(red, delay=1, orphaned=True)])
     yield one("a child left running past the deadline", [*waits, "2s", GITHUB_PR], [resolve, replace(poll, delay=4, orphaned=True)])
     yield one("a locate past the deadline", [*waits, "1s", "#1"], [Reply(b"t", delay=3)], remotes={"origin": "https://code.example.com/o/r"})
-
-
-# --- Running -------------------------------------------------------------------------------------
 
 
 @dataclass
@@ -641,7 +630,7 @@ def run_step(binary: Path, fakes: Fakes, step: Step, work: Path, env: dict[str, 
     finally:
         os.close(writer)
     files = {
-        str(path.relative_to(work)): normalised(path.read_text(errors="surrogateescape"), started, held)
+        str(path.relative_to(work)): normalised(path.read_bytes().decode(errors="surrogateescape"), started, held)
         for path in sorted(work.rglob("*"))
         if path.is_file() and os.access(path, os.R_OK) and ".git" not in path.parts
     }

@@ -72,7 +72,7 @@ class Fakes:
 
     def calls(self) -> str:
         path = self.replies / "calls"
-        return path.read_text() if path.exists() else ""
+        return path.read_bytes().decode(errors="surrogateescape") if path.exists() else ""
 
 
 def fixture(name: str, delay: int = 0) -> Reply:
