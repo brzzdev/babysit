@@ -25,10 +25,14 @@ use crate::target::{self, Locator};
 
 /// The most calls in flight to one host.
 const CALLS_PER_HOST: usize = 16;
-/// Consecutive failed polls of one target that end the run.
+/// Consecutive failures of one call, quick retries aside, that end the run.
 const GIVE_UP_AFTER: u32 = 10;
 /// Kept well inside GitHub's `RECENT_OVERLAP`: an edit made during a longer poll can be lost.
 const POLL_LIMIT: Duration = Duration::from_hours(1);
+/// The longest a failed call may have run and still be retried quickly, so that hangs never are.
+const QUICK_FAILURE_MAX: Duration = Duration::from_secs(10);
+/// The waits before a streak's quick retries, made ahead of the one due at the interval.
+const QUICK_RETRIES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 const RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 const RATE_LIMIT_WAIT_MAX: Duration = Duration::from_mins(15);
 
@@ -178,8 +182,12 @@ struct Watch<'a> {
 
 /// When a call may next be made, and how many in a row have failed.
 struct Attempts {
+    /// Leaves out the failures of quick retries.
     failures: u32,
     next: SystemTime,
+    quick_retries: usize,
+    /// When the call is due at the interval: later than `next` when that is a quick retry.
+    spaced: SystemTime,
 }
 
 impl Attempts {
@@ -187,6 +195,8 @@ impl Attempts {
         Self {
             failures: 0,
             next: now,
+            quick_retries: 0,
+            spaced: now,
         }
     }
 }
@@ -223,25 +233,27 @@ struct Viewer {
     name: String,
 }
 
-/// A call to `host` that may be made once `next` passes.
+/// A call to `host` that may be made once `attempts` and the host allow it.
 struct Request<'a, T> {
     argument: T,
+    attempts: &'a Attempts,
     host: &'a str,
-    next: SystemTime,
 }
 
-/// What a call answered, and when.
+/// What a call answered, when, and when it started.
 struct Landed<A> {
     answer: Result<(A, Hints), Failure>,
     at: SystemTime,
+    started: SystemTime,
     /// When the host may next be called, on the first request given whose answer holds it.
     wait: Option<SystemTime>,
 }
 
-/// A failed call: the kind of call, and the name its failure reports.
+/// A failed call.
 struct Call<'a> {
     kind: &'a str,
     name: &'a str,
+    started: SystemTime,
 }
 
 /// What a failed call leaves the run to do.
@@ -360,17 +372,17 @@ impl<'a> Watch<'a> {
         let resolves = self
             .pending
             .iter()
-            .map(|pending| schedule.due(&pending.reference.host, pending.attempts.next));
+            .map(|pending| schedule.due(&pending.reference.host, &pending.attempts));
         let lookups = self
             .viewers
             .iter()
             .filter(|viewer| viewer.id.is_none())
-            .map(|viewer| schedule.due(&viewer.host, viewer.attempts.next));
+            .map(|viewer| schedule.due(&viewer.host, &viewer.attempts));
         let polls = self
             .tracked
             .iter()
             .filter(|tracked| pollable(&self.viewers, &tracked.target.host))
-            .map(|tracked| schedule.due(&tracked.target.host, tracked.attempts.next));
+            .map(|tracked| schedule.due(&tracked.target.host, &tracked.attempts));
         resolves
             .chain(lookups)
             .chain(polls)
@@ -417,7 +429,13 @@ impl<'a> Watch<'a> {
             .iter_mut()
             .filter(|tracked| pollable(viewers, &tracked.target.host));
         for (tracked, landed) in polled.zip(landed) {
-            let Some(Landed { answer, at, wait }) = landed else {
+            let Some(Landed {
+                answer,
+                at,
+                started,
+                wait,
+            }) = landed
+            else {
                 continue;
             };
             let host = &tracked.target.host;
@@ -426,14 +444,14 @@ impl<'a> Watch<'a> {
             }
             let poll = match answer {
                 Ok((poll, hints)) => {
-                    tracked.attempts.failures = 0;
-                    tracked.attempts.next = at + schedule.spacing(hints);
+                    tracked.attempts = Attempts::new(at + schedule.spacing(hints));
                     poll
                 }
                 Err(failure) => {
                     let call = Call {
                         kind: "poll",
                         name: &tracked.target.url,
+                        started,
                     };
                     let fallout =
                         schedule.failed(&mut tracked.attempts, &call, failure, at, stderr);
@@ -492,8 +510,8 @@ impl<'a> Watch<'a> {
             .filter(|tracked| pollable(&self.viewers, &tracked.target.host))
             .map(|tracked| Request {
                 argument: tracked,
+                attempts: &tracked.attempts,
                 host: &tracked.target.host,
-                next: tracked.attempts.next,
             })
             .collect();
         let deadline = self.schedule.call_deadline;
@@ -537,8 +555,8 @@ impl<'a> Watch<'a> {
             .iter()
             .map(|pending| Request {
                 argument: &pending.reference,
+                attempts: &pending.attempts,
                 host: &pending.reference.host,
-                next: pending.attempts.next,
             })
             .collect();
         let deadline = self.schedule.call_deadline;
@@ -550,7 +568,13 @@ impl<'a> Watch<'a> {
             |_, _, _| ControlFlow::Continue(()),
         );
         for (mut pending, landed) in mem::take(&mut self.pending).into_iter().zip(landed) {
-            let Some(Landed { answer, at, wait }) = landed else {
+            let Some(Landed {
+                answer,
+                at,
+                started,
+                wait,
+            }) = landed
+            else {
                 self.pending.push(pending);
                 continue;
             };
@@ -564,6 +588,7 @@ impl<'a> Watch<'a> {
                     let call = Call {
                         kind: "resolve",
                         name: pending.given,
+                        started,
                     };
                     let attempts = &mut pending.attempts;
                     settle(
@@ -601,8 +626,8 @@ impl<'a> Watch<'a> {
             .filter(|viewer| viewer.id.is_none())
             .map(|viewer| Request {
                 argument: (viewer.forge, viewer.host.as_str()),
+                attempts: &viewer.attempts,
                 host: &viewer.host,
-                next: viewer.attempts.next,
             })
             .collect();
         let deadline = self.schedule.call_deadline;
@@ -615,7 +640,13 @@ impl<'a> Watch<'a> {
         );
         let unknown = self.viewers.iter_mut().filter(|viewer| viewer.id.is_none());
         for (viewer, landed) in unknown.zip(landed) {
-            let Some(Landed { answer, at, wait }) = landed else {
+            let Some(Landed {
+                answer,
+                at,
+                started,
+                wait,
+            }) = landed
+            else {
                 continue;
             };
             if let Some(until) = wait {
@@ -631,6 +662,7 @@ impl<'a> Watch<'a> {
                     let call = Call {
                         kind: "viewer lookup",
                         name: resolved.map_or(&viewer.name, |tracked| &tracked.target.url),
+                        started,
                     };
                     let attempts = &mut viewer.attempts;
                     settle(
@@ -765,7 +797,7 @@ impl Schedule {
         let mut waiting: Vec<_> = requests
             .iter()
             .enumerate()
-            .filter(|(_, request)| self.due(request.host, request.next) <= now)
+            .filter(|(_, request)| self.due(request.host, request.attempts) <= now)
             .collect();
         let mut landed: Vec<_> = requests.iter().map(|_| None).collect();
         let mut in_flight: HashMap<&str, usize> = HashMap::new();
@@ -774,8 +806,9 @@ impl Schedule {
             loop {
                 waiting.retain(|&(index, request)| {
                     let calls = in_flight.entry(request.host).or_default();
+                    let started = clock.now();
                     if *calls == CALLS_PER_HOST
-                        || self.due(request.host, request.next) > clock.now()
+                        || self.due(request.host, request.attempts) > started
                     {
                         return true;
                     }
@@ -785,14 +818,14 @@ impl Schedule {
                         // A panic that sent nothing would leave the round waiting for an answer.
                         let answer =
                             panic::catch_unwind(AssertUnwindSafe(|| call(&request.argument)));
-                        sender.send((index, answer))
+                        sender.send((index, started, answer))
                     });
                     false
                 });
                 if in_flight.values().all(|calls| *calls == 0) {
                     break;
                 }
-                let (index, answer) = answers.recv().expect("`sender` outlives the loop");
+                let (index, started, answer) = answers.recv().expect("`sender` outlives the loop");
                 let answer = answer.unwrap_or_else(|panic| panic::resume_unwind(panic));
                 let at = clock.now();
                 let Request { argument, host, .. } = &requests[index];
@@ -811,7 +844,12 @@ impl Schedule {
                     }
                     Err(Failure::Fatal { .. } | Failure::Transient { .. }) => None,
                 };
-                landed[index] = Some(Landed { answer, at, wait });
+                landed[index] = Some(Landed {
+                    answer,
+                    at,
+                    started,
+                    wait,
+                });
             }
         });
         self.settle_backoffs();
@@ -821,24 +859,23 @@ impl Schedule {
                 && landed.wait.is_some()
             {
                 let first = noted.insert(request.host);
-                landed.wait = first.then(|| self.due(request.host, landed.at));
+                landed.wait = self.hosts[request.host].until.filter(|_| first);
             }
         }
         landed
     }
 
-    /// The later of `next` and the end of `host`'s cooldown.
-    fn due(&self, host: &str, next: SystemTime) -> SystemTime {
+    /// `next`, unless `host`'s cooldown outlasts it: a quick retry then gives way to its slot.
+    fn due(&self, host: &str, attempts: &Attempts) -> SystemTime {
         let cooldown = self.hosts.get(host).and_then(|cooldown| cooldown.until);
-        cooldown.map_or(next, |until| until.max(next))
+        cooldown
+            .filter(|until| *until > attempts.next)
+            .map_or(attempts.next, |until| until.max(attempts.spaced))
     }
 
     /// The interval, stretched to whatever the forge asked for.
     fn spacing(&self, hints: Hints) -> Duration {
-        [hints.poll_interval, hints.retry_after]
-            .into_iter()
-            .flatten()
-            .fold(self.interval, Duration::max)
+        self.interval.max(hints.asked())
     }
 
     /// Records a complete successful poll at `now`: a spent quota holds the host until the refill
@@ -881,20 +918,49 @@ impl Schedule {
         now: SystemTime,
         stderr: &mut impl Write,
     ) -> Fallout {
+        // One held up until the retry due at the interval stands in for it.
+        let quick = call.started < attempts.spaced;
+        if quick {
+            attempts.quick_retries += 1;
+        }
         match failure {
             Failure::TimedOut => Fallout::Deadline,
             Failure::RateLimited { .. } => Fallout::Retry,
             Failure::Transient { hints, message, .. }
-                if attempts.failures + 1 < self.give_up_after =>
+                if quick || attempts.failures + 1 < self.give_up_after =>
             {
-                attempts.failures += 1;
-                let wait = self.spacing(hints);
-                attempts.next = now + wait;
+                let wait = self.retry(attempts, call, hints, quick, now);
                 notify_retry(stderr, call, wait, &message);
                 Fallout::Retry
             }
             failure => Fallout::End(Envelope::from_failure(failure, call.name)),
         }
+    }
+
+    fn retry(
+        &self,
+        attempts: &mut Attempts,
+        call: &Call,
+        hints: Hints,
+        quick: bool,
+        now: SystemTime,
+    ) -> Duration {
+        let failed_fast = now
+            .duration_since(call.started)
+            .is_ok_and(|took| took <= QUICK_FAILURE_MAX);
+        if !quick {
+            attempts.failures += 1;
+        }
+        // A slow quick retry that ran past its slot must not be called again at once.
+        if !quick || (!failed_fast && attempts.spaced <= now) {
+            attempts.spaced = now + self.interval;
+        }
+        attempts.spaced = attempts.spaced.max(now + hints.asked());
+        attempts.next = attempts.spaced;
+        if failed_fast && let Some(wait) = QUICK_RETRIES.get(attempts.quick_retries) {
+            attempts.next = attempts.spaced.min(now + hints.asked().max(*wait));
+        }
+        attempts.next.duration_since(now).unwrap_or_default()
     }
 
     /// When the host may be called again: a `retry-after` above zero, the quota reset, or a
@@ -938,7 +1004,7 @@ fn backoff(backoffs: u32) -> Duration {
 }
 
 fn notify_retry(stderr: &mut impl Write, call: &Call, wait: Duration, reason: &str) {
-    let Call { kind, name } = call;
+    let Call { kind, name, .. } = call;
     let wait = wait.as_secs();
     let _ = writeln!(
         stderr,
@@ -2478,12 +2544,14 @@ mod tests {
     }
 
     #[test]
-    fn ten_consecutive_failed_polls_give_up_naming_the_target() {
+    fn ten_failed_polls_besides_two_quick_retries_give_up_naming_the_target() {
         let sandbox = Sandbox::new("give-up");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
         let before = saved(&sandbox.snapshot());
-        let failures = (1..=10)
-            .map(|attempt| fails(URL, transient(&format!("HTTP 502: attempt {attempt}"))))
+        let failed = |attempt| Err(transient(&format!("HTTP 502: attempt {attempt}")));
+        let failures = (1..=8)
+            .map(|attempt| slow(URL, 60, failed(attempt)))
+            .chain((9..=12).map(|attempt| step(URL, failed(attempt))))
             .collect();
 
         let traced = trace(&args(&[URL], &sandbox.snapshot(), None), failures);
@@ -2495,14 +2563,14 @@ mod tests {
                 "kind": "poll_failed",
                 "forge": "github",
                 "target": URL,
-                "message": "HTTP 502: attempt 10",
+                "message": "HTTP 502: attempt 12",
             }),
         );
         assert_eq!(
             seconds(&traced),
-            [0, 30, 60, 90, 120, 150, 180, 210, 240, 270]
+            [0, 90, 180, 270, 360, 450, 540, 630, 720, 722, 727, 750]
         );
-        assert_eq!(traced.stderr.lines().count(), 9);
+        assert_eq!(traced.stderr.lines().count(), 11);
         assert_eq!(
             traced.stderr.lines().next().unwrap(),
             format!("babysit: poll failed for {URL}, retrying in 30s: HTTP 502: attempt 1"),
@@ -2514,7 +2582,7 @@ mod tests {
     fn a_successful_poll_resets_the_failure_count() {
         let sandbox = Sandbox::new("reset-count");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
-        let streak = || (0..9).map(|_| fails(URL, transient("HTTP 502")));
+        let streak = || (0..11).map(|_| fails(URL, transient("HTTP 502")));
         let polls = streak()
             .chain([returns(URL, poll(&["1"]))])
             .chain(streak())
@@ -2524,6 +2592,24 @@ mod tests {
         let traced = trace(&args(&[URL], &sandbox.snapshot(), None), polls);
 
         assert!(woke(&traced), "{}", traced.envelope);
+    }
+
+    #[test]
+    fn a_poll_that_hung_gets_no_quick_retry() {
+        let sandbox = Sandbox::new("hung-poll");
+        seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
+
+        let traced = trace(
+            &args(&[URL], &sandbox.snapshot(), None),
+            vec![
+                fails(URL, transient("HTTP 502")),
+                slow(URL, 60, Err(transient("gh did not answer within 60s"))),
+                returns(URL, poll(&["1", "2"])),
+            ],
+        );
+
+        assert!(woke(&traced));
+        assert_eq!(seconds(&traced), [0, 2, 92]);
     }
 
     #[test]
@@ -2574,6 +2660,7 @@ mod tests {
         let startup = Startup {
             resolves: vec![
                 (URL, Err(transient("HTTP 502"))),
+                (URL, Err(rate_limited(retry_after(5)))),
                 (URL, Err(rate_limited(retry_after(100)))),
             ],
             ..Startup::default()
@@ -2590,7 +2677,8 @@ mod tests {
         assert_eq!(
             traced.stderr,
             format!(
-                "babysit: resolve failed for {URL}, retrying in 30s: HTTP 502\n\
+                "babysit: resolve failed for {URL}, retrying in 2s: HTTP 502\n\
+                 babysit: rate limited on github.com, waiting until 2026-10-20T19:19:24Z\n\
                  babysit: rate limited on github.com, waiting until 2026-10-20T19:21:27Z\n"
             ),
         );
@@ -2600,7 +2688,7 @@ mod tests {
     fn ten_failed_resolutions_give_up_naming_the_target_as_given() {
         let sandbox = Sandbox::new("startup-give-up");
         let startup = Startup {
-            resolves: (0..10).map(|_| (URL, Err(transient("HTTP 502")))).collect(),
+            resolves: (0..12).map(|_| (URL, Err(transient("HTTP 502")))).collect(),
             ..Startup::default()
         };
 
@@ -2920,14 +3008,21 @@ mod tests {
 
         let traced = trace(
             &args(&[URL], &sandbox.snapshot(), None),
-            vec![fails(URL, unavailable), returns(URL, poll(&["1", "2"]))],
+            vec![
+                fails(URL, transient("HTTP 502")),
+                fails(URL, unavailable),
+                returns(URL, poll(&["1", "2"])),
+            ],
         );
 
         assert!(woke(&traced));
-        assert_eq!(seconds(&traced), [0, 90]);
+        assert_eq!(seconds(&traced), [0, 2, 92]);
         assert_eq!(
             traced.stderr,
-            format!("babysit: poll failed for {URL}, retrying in 90s: HTTP 503\n")
+            format!(
+                "babysit: poll failed for {URL}, retrying in 2s: HTTP 502\n\
+                 babysit: poll failed for {URL}, retrying in 90s: HTTP 503\n"
+            )
         );
     }
 
@@ -2952,7 +3047,7 @@ mod tests {
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
 
         let traced = trace(
-            &args(&[URL], &sandbox.snapshot(), Some(45)),
+            &args(&[URL], &sandbox.snapshot(), Some(5)),
             vec![
                 fails(URL, transient("HTTP 502")),
                 fails(URL, transient("HTTP 502")),
@@ -3066,6 +3161,30 @@ mod tests {
 
         assert!(woke(&traced));
         assert_eq!(seconds(&traced), [0, 100, 500]);
+    }
+
+    #[test]
+    fn a_quick_retry_a_rate_limit_holds_up_waits_for_the_interval() {
+        let sandbox = Sandbox::new("held-quick-retry");
+        seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
+        let args = Args {
+            interval: Duration::from_mins(10),
+            ..args(&[URL, OTHER], &sandbox.snapshot(), None)
+        };
+
+        let traced = trace(
+            &args,
+            vec![
+                fails(URL, transient("HTTP 502")),
+                fails(OTHER, transient("HTTP 502").paced(retry_after(5))),
+                fails(URL, rate_limited(Hints::default())),
+                returns(URL, poll(&["1", "2"])),
+                returns(OTHER, poll(&["1"])),
+            ],
+        );
+
+        assert!(woke(&traced));
+        assert_eq!(seconds(&traced), [0, 0, 2, 600, 600]);
     }
 
     #[test]
@@ -3343,14 +3462,10 @@ mod tests {
         let traced = trace_starting(
             &args,
             startup,
-            vec![
-                returns(URL, green()),
-                returns(URL, green()),
-                returns(OTHER, green()),
-            ],
+            vec![returns(URL, green()), returns(OTHER, green())],
         );
 
-        assert_eq!(seconds(&traced), [0, 30, 30]);
+        assert_eq!(seconds(&traced), [0, 2]);
         assert_eq!(traced.envelope["outcome"], "met");
     }
 

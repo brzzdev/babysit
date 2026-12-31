@@ -147,7 +147,7 @@ run the identical command again, as in step 5.
 | `cli_missing`      | Tell the user which of `gh`, `glab`, `git`, or `curl` is missing, or that `curl` is older than 8.3                                                                                         |
 | `condition_unfit`  | Every condition tests a field the target doesn't carry: `colour` on an issue or Slack thread, or `absent_ci`, `merge`, or `unresolved_threads` on anything but a PR or MR. Fix the command |
 | `lock_held`        | Another run owns this snapshot file. If you lost it, [recover it](#a-lost-run). Otherwise wait for it, or use another file; the `.lock` file stays, so leave it                            |
-| `poll_failed`      | The forge failed 10 calls in a row, once under `--timeout 0`, or once on Slack's `invalid_arguments`. Report it before starting another run                                                |
+| `poll_failed`      | The forge failed 10 calls in a row, not counting quick retries, once under `--timeout 0`, or once on Slack's `invalid_arguments`. Report it before starting another run                    |
 | `snapshot_io`      | The snapshot file or its directory can't be read or written                                                                                                                                |
 | `target_not_found` | The target is wrong, gone, or not visible to the CLI's account                                                                                                                             |
 

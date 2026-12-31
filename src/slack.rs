@@ -105,9 +105,6 @@ impl<'a, E: Exec> Slack<'a, E> {
                 format!("curl couldn't start the call; babysit needs curl 8.3 or later: {reason}");
             return Err(fatal(ErrorKind::CliMissing, &message));
         }
-        if output.code != Some(0) {
-            return Err(transient(&format!("curl failed: {reason}")));
-        }
         let Some(response) = response::parse(&output.stdout) else {
             return Err(transient(&format!("curl printed no HTTP reply: {reason}")));
         };
@@ -117,6 +114,9 @@ impl<'a, E: Exec> Slack<'a, E> {
         };
         if response.status == STATUS_TOO_MANY_REQUESTS {
             return Err(rate_limited(hints));
+        }
+        if output.code != Some(0) {
+            return Err(transient(&format!("curl failed: {reason}")).paced(hints));
         }
         if response.status != STATUS_OK {
             return Err(transient(&format!("HTTP {}", response.status)).paced(hints));
@@ -793,21 +793,33 @@ mod tests {
     }
 
     #[test]
-    fn a_429_or_a_ratelimited_error_waits_out_retry_after() {
+    fn a_failure_keeps_its_retry_after_even_when_the_reply_is_cut_off() {
+        let limited = include_str!("slack/fixtures/poll_rate_limited.http");
         let ratelimited = include_str!("slack/fixtures/poll_thread_not_found.http")
             .replace("thread_not_found", "ratelimited")
             .replace("x-slack-failure", "retry-after: 30\r\nx-slack-failure");
+        let cut_off = |stdout: &str| Output {
+            code: Some(18),
+            stderr: "curl: (18) end of response with 22 bytes missing".to_owned(),
+            stdout: stdout.replace(r#""error":"ratelimited"}"#, ""),
+        };
+        let unavailable = limited.replace("HTTP/2 429", "HTTP/2 503");
 
-        for stdout in [
-            include_str!("slack/fixtures/poll_rate_limited.http"),
-            &ratelimited,
+        for (case, output, expects_limit) in [
+            ("429", Output::exited(0, limited), true),
+            ("ratelimited", Output::exited(0, &ratelimited), true),
+            ("429 cut off", cut_off(limited), true),
+            ("503 cut off", cut_off(&unavailable), false),
         ] {
-            let failure = poll_calls([replies("", stdout)]).unwrap_err();
+            let failure = poll_calls([(replies("", "").0, Ok(output))]).unwrap_err();
 
-            let Failure::RateLimited { hints, .. } = failure else {
-                panic!("not a rate limit: {failure:?}");
+            let (hints, is_limit) = match failure {
+                Failure::RateLimited { hints, .. } => (hints, true),
+                Failure::Transient { hints, .. } => (hints, false),
+                other => panic!("{case}: {other:?}"),
             };
-            assert_eq!(hints.retry_after, Some(Duration::from_secs(30)));
+            assert_eq!(is_limit, expects_limit, "{case}");
+            assert_eq!(hints.retry_after, Some(Duration::from_secs(30)), "{case}");
         }
     }
 
