@@ -1,8 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
+use std::mem;
 use std::ops::ControlFlow;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::cli::Args;
@@ -13,12 +17,14 @@ use crate::envelope::{
     self, EXIT_ERROR, EXIT_FORGOTTEN, Envelope, ErrorKind, Forge, Outcome, Summary,
 };
 use crate::exec::Exec;
-use crate::forge::{Backend, Failure, Hints, Snapshot, Target};
+use crate::forge::{Backend, Failure, Hints, Poll, Snapshot, Target};
 use crate::reference::Reference;
 use crate::rule::{self, Unruled};
 use crate::snapshot_file::{self, Entry, SnapshotFile};
 use crate::target::{self, Locator};
 
+/// The most calls in flight to one host.
+const CALLS_PER_HOST: usize = 16;
 /// Consecutive failed polls of one target that end the run.
 const GIVE_UP_AFTER: u32 = 10;
 const RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
@@ -215,9 +221,23 @@ struct Viewer {
     name: String,
 }
 
-/// A failed call: the kind of call, its host, and the name its failure reports.
-struct Call<'a> {
+/// A call to `host` that may be made once `next` passes.
+struct Request<'a, T> {
+    argument: T,
     host: &'a str,
+    next: SystemTime,
+}
+
+/// What a call answered, and when.
+struct Landed<A> {
+    answer: Result<(A, Hints), Failure>,
+    at: SystemTime,
+    /// When the host may next be called, on the first request given whose answer holds it.
+    wait: Option<SystemTime>,
+}
+
+/// A failed call: the kind of call, and the name its failure reports.
+struct Call<'a> {
     kind: &'a str,
     name: &'a str,
 }
@@ -228,6 +248,12 @@ enum Fallout {
     Deadline,
     End(Envelope),
     Retry,
+}
+
+impl Tracked {
+    fn baseline(&self) -> Option<&Snapshot> {
+        self.polled.as_ref().or(self.stored.as_ref())
+    }
 }
 
 impl<'a> Watch<'a> {
@@ -332,8 +358,7 @@ impl<'a> Watch<'a> {
             .expect("every run has a call left to make")
     }
 
-    /// Makes each call that is due, saving a first baseline at once; returns the round's wake or
-    /// failure.
+    /// Makes the calls that are due; returns the round's wake or failure.
     fn round(
         &mut self,
         args: &Args,
@@ -352,6 +377,7 @@ impl<'a> Watch<'a> {
         {
             return Ok(Some(Envelope::ended(Outcome::TimedOut)));
         }
+        let (landed, unsaved) = self.poll_due(backends, clock, file);
         let Self {
             schedule,
             tracked,
@@ -367,56 +393,49 @@ impl<'a> Watch<'a> {
         for tracked in tracked.iter_mut() {
             tracked.evaluated = false;
         }
-        for tracked in tracked {
-            let host = &tracked.target.host;
-            if !pollable(viewers, host) || schedule.due(host, tracked.attempts.next) > clock.now() {
+        let polled = tracked
+            .iter_mut()
+            .filter(|tracked| pollable(viewers, &tracked.target.host));
+        for (tracked, landed) in polled.zip(landed) {
+            let Some(Landed { answer, at, wait }) = landed else {
                 continue;
+            };
+            let host = &tracked.target.host;
+            if let Some(until) = wait {
+                notify_wait(stderr, host, until);
             }
-            let polled = backends
-                .of(tracked.target.forge)
-                .poll(&tracked.target, schedule.call_deadline);
-            let now = clock.now();
-            let poll = match polled {
+            let poll = match answer {
                 Ok((poll, hints)) => {
                     tracked.attempts.failures = 0;
-                    tracked.attempts.next = now + schedule.spacing(hints);
-                    if let Some(until) = schedule.polled(host, hints, now) {
-                        notify_wait(stderr, host, until);
-                    }
+                    tracked.attempts.next = at + schedule.spacing(hints);
                     poll
                 }
                 Err(failure) => {
                     let call = Call {
-                        host,
                         kind: "poll",
                         name: &tracked.target.url,
                     };
                     let fallout =
-                        schedule.failed(&mut tracked.attempts, &call, failure, now, stderr);
-                    // Every later call would be killed at once by the passed deadline.
+                        schedule.failed(&mut tracked.attempts, &call, failure, at, stderr);
                     if settle(fallout, &mut failed).is_break() {
                         failed = Some(Envelope::ended(Outcome::TimedOut));
-                        break;
                     }
                     continue;
                 }
             };
             tracked.evaluated = true;
-            let Some(baseline) = tracked.polled.as_ref().or(tracked.stored.as_ref()) else {
-                let poll = Snapshot::first(poll, now);
-                let first = entry(&tracked.target, poll.clone());
-                tracked.polled = Some(poll);
-                file.save([first])?;
+            let Some(baseline) = tracked.baseline() else {
+                tracked.polled = Some(Snapshot::first(poll, at));
                 continue;
             };
-            let (mut seen, next) = diff(baseline, poll, now);
+            let (mut seen, next) = diff(baseline, poll, at);
             tracked.polled = Some(next);
             let me = viewer_on(viewers, host).and_then(|viewer| viewer.id.as_deref());
             seen.retain(|event| rule::wakes(&args.on, &args.ignore, unruled, event, me));
             if seen.is_empty() {
                 continue;
             }
-            let observed_at = rfc3339(clock.now());
+            let observed_at = rfc3339(at);
             events.extend(seen.into_iter().map(|mut seen| {
                 let truncated = args.brief && seen.detail.body_mut().is_some_and(envelope::shorten);
                 envelope::Event {
@@ -427,6 +446,9 @@ impl<'a> Watch<'a> {
                 }
             }));
         }
+        if let Some(error) = unsaved {
+            return Err(error);
+        }
         if events.is_empty() {
             return Ok(failed);
         }
@@ -436,7 +458,50 @@ impl<'a> Watch<'a> {
         }))
     }
 
-    /// Resolves each pending name that is due, tracking a new target in first-occurrence order;
+    /// Polls the targets that are due, saving each first baseline as it lands; returns what landed
+    /// for each pollable target, and the first save to fail.
+    fn poll_due(
+        &mut self,
+        backends: &Backends,
+        clock: &impl Clock,
+        file: &mut SnapshotFile,
+    ) -> (Vec<Option<Landed<Poll>>>, Option<io::Error>) {
+        let requests: Vec<_> = self
+            .tracked
+            .iter()
+            .filter(|tracked| pollable(&self.viewers, &tracked.target.host))
+            .map(|tracked| Request {
+                argument: tracked,
+                host: &tracked.target.host,
+                next: tracked.attempts.next,
+            })
+            .collect();
+        let deadline = self.schedule.call_deadline;
+        let mut unsaved = None;
+        let landed = self.schedule.make(
+            clock,
+            &requests,
+            |tracked| {
+                let backend = backends.of(tracked.target.forge);
+                backend.poll(&tracked.target, deadline)
+            },
+            Schedule::polled,
+            |tracked, poll, at| {
+                if tracked.baseline().is_some() {
+                    return ControlFlow::Continue(());
+                }
+                let first = Snapshot::first(poll.clone(), at);
+                if let Err(error) = file.save([entry(&tracked.target, first)]) {
+                    unsaved.get_or_insert(error);
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        (landed, unsaved)
+    }
+
+    /// Resolves the pending names that are due, tracking a new target in first-occurrence order;
     /// breaks when the deadline killed a call.
     fn resolve_due(
         &mut self,
@@ -447,40 +512,48 @@ impl<'a> Watch<'a> {
         stderr: &mut impl Write,
         failed: &mut Option<Envelope>,
     ) -> ControlFlow<()> {
-        let mut index = 0;
-        while let Some(pending) = self.pending.get_mut(index) {
-            let host = &pending.reference.host;
-            if self.schedule.due(host, pending.attempts.next) > clock.now() {
-                index += 1;
+        let requests: Vec<_> = self
+            .pending
+            .iter()
+            .map(|pending| Request {
+                argument: &pending.reference,
+                host: &pending.reference.host,
+                next: pending.attempts.next,
+            })
+            .collect();
+        let deadline = self.schedule.call_deadline;
+        let landed = self.schedule.make(
+            clock,
+            &requests,
+            |reference| backends.of(reference.forge).resolve(reference, deadline),
+            Schedule::answered,
+            |_, _, _| ControlFlow::Continue(()),
+        );
+        for (mut pending, landed) in mem::take(&mut self.pending).into_iter().zip(landed) {
+            let Some(Landed { answer, at, wait }) = landed else {
+                self.pending.push(pending);
                 continue;
+            };
+            let host = &pending.reference.host;
+            if let Some(until) = wait {
+                notify_wait(stderr, host, until);
             }
-            let resolved = backends
-                .of(pending.reference.forge)
-                .resolve(&pending.reference, self.schedule.call_deadline);
-            let now = clock.now();
-            let target = match resolved {
-                Ok((target, hints)) => {
-                    if let Some(until) = self.schedule.answered(host, hints, now) {
-                        notify_wait(stderr, host, until);
-                    }
-                    target
-                }
+            let target = match answer {
+                Ok((target, _)) => target,
                 Err(failure) => {
                     let call = Call {
-                        host,
                         kind: "resolve",
                         name: pending.given,
                     };
                     let attempts = &mut pending.attempts;
                     settle(
-                        self.schedule.failed(attempts, &call, failure, now, stderr),
+                        self.schedule.failed(attempts, &call, failure, at, stderr),
                         failed,
                     )?;
-                    index += 1;
+                    self.pending.push(pending);
                     continue;
                 }
             };
-            let pending = self.pending.remove(index);
             if let Err(failure) = target::check_host(pending.given, &pending.reference, &target) {
                 failed.get_or_insert(Envelope::from_failure(failure, pending.given));
                 continue;
@@ -489,12 +562,12 @@ impl<'a> Watch<'a> {
                 failed.get_or_insert(unfit(&target));
                 continue;
             }
-            self.track(file, target, pending.order, now);
+            self.track(file, target, pending.order, at);
         }
         ControlFlow::Continue(())
     }
 
-    /// Looks up each host's viewer that is due; breaks when the deadline killed a call.
+    /// Looks up the hosts' viewers that are due; breaks when the deadline killed a call.
     fn look_up_due(
         &mut self,
         backends: &Backends,
@@ -502,34 +575,46 @@ impl<'a> Watch<'a> {
         stderr: &mut impl Write,
         failed: &mut Option<Envelope>,
     ) -> ControlFlow<()> {
-        for viewer in self.viewers.iter_mut().filter(|viewer| viewer.id.is_none()) {
-            if self.schedule.due(&viewer.host, viewer.attempts.next) > clock.now() {
+        let requests: Vec<_> = self
+            .viewers
+            .iter()
+            .filter(|viewer| viewer.id.is_none())
+            .map(|viewer| Request {
+                argument: (viewer.forge, viewer.host.as_str()),
+                host: &viewer.host,
+                next: viewer.attempts.next,
+            })
+            .collect();
+        let deadline = self.schedule.call_deadline;
+        let landed = self.schedule.make(
+            clock,
+            &requests,
+            |(forge, host)| backends.of(*forge).viewer(host, deadline),
+            Schedule::answered,
+            |_, _, _| ControlFlow::Continue(()),
+        );
+        let unknown = self.viewers.iter_mut().filter(|viewer| viewer.id.is_none());
+        for (viewer, landed) in unknown.zip(landed) {
+            let Some(Landed { answer, at, wait }) = landed else {
                 continue;
+            };
+            if let Some(until) = wait {
+                notify_wait(stderr, &viewer.host, until);
             }
-            let looked_up = backends
-                .of(viewer.forge)
-                .viewer(&viewer.host, self.schedule.call_deadline);
-            let now = clock.now();
-            match looked_up {
-                Ok((id, hints)) => {
-                    if let Some(until) = self.schedule.answered(&viewer.host, hints, now) {
-                        notify_wait(stderr, &viewer.host, until);
-                    }
-                    viewer.id = Some(id);
-                }
+            match answer {
+                Ok((id, _)) => viewer.id = Some(id),
                 Err(failure) => {
                     let resolved = self
                         .tracked
                         .iter()
                         .find(|tracked| tracked.target.host == viewer.host);
                     let call = Call {
-                        host: &viewer.host,
                         kind: "viewer lookup",
                         name: resolved.map_or(&viewer.name, |tracked| &tracked.target.url),
                     };
                     let attempts = &mut viewer.attempts;
                     settle(
-                        self.schedule.failed(attempts, &call, failure, now, stderr),
+                        self.schedule.failed(attempts, &call, failure, at, stderr),
                         failed,
                     )?;
                 }
@@ -631,6 +716,84 @@ impl Schedule {
         }
     }
 
+    /// Makes each request that is due now on a thread of its own, and returns what landed in the
+    /// order of `requests`. `pace` applies a success to its host's cooldown.
+    ///
+    /// A request is left unmade once its host's cooldown starts, the deadline kills a call, or
+    /// `land`, called with each success as it arrives, breaks.
+    fn make<T: Sync, A: Send>(
+        &mut self,
+        clock: &impl Clock,
+        requests: &[Request<T>],
+        call: impl Fn(&T) -> Result<(A, Hints), Failure> + Sync,
+        pace: fn(&mut Self, &str, Hints, SystemTime) -> Option<SystemTime>,
+        mut land: impl FnMut(&T, &A, SystemTime) -> ControlFlow<()>,
+    ) -> Vec<Option<Landed<A>>> {
+        let now = clock.now();
+        let mut waiting: Vec<_> = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| self.due(request.host, request.next) <= now)
+            .collect();
+        let mut landed: Vec<_> = requests.iter().map(|_| None).collect();
+        let mut in_flight: HashMap<&str, usize> = HashMap::new();
+        let (sender, answers) = mpsc::channel();
+        thread::scope(|scope| {
+            loop {
+                waiting.retain(|&(index, request)| {
+                    let calls = in_flight.entry(request.host).or_default();
+                    if *calls == CALLS_PER_HOST
+                        || self.due(request.host, request.next) > clock.now()
+                    {
+                        return true;
+                    }
+                    *calls += 1;
+                    let (call, sender) = (&call, sender.clone());
+                    scope.spawn(move || {
+                        // A panic that sent nothing would leave the round waiting for an answer.
+                        let answer =
+                            panic::catch_unwind(AssertUnwindSafe(|| call(&request.argument)));
+                        sender.send((index, answer))
+                    });
+                    false
+                });
+                if in_flight.values().all(|calls| *calls == 0) {
+                    break;
+                }
+                let (index, answer) = answers.recv().expect("`sender` outlives the loop");
+                let answer = answer.unwrap_or_else(|panic| panic::resume_unwind(panic));
+                let at = clock.now();
+                let Request { argument, host, .. } = &requests[index];
+                *in_flight.entry(host).or_default() -= 1;
+                let wait = match &answer {
+                    Ok((value, hints)) => {
+                        if land(argument, value, at).is_break() {
+                            waiting.clear();
+                        }
+                        pace(self, host, *hints, at)
+                    }
+                    Err(Failure::RateLimited { hints, .. }) => self.rate_limited(host, *hints, at),
+                    Err(Failure::TimedOut) => {
+                        waiting.clear();
+                        None
+                    }
+                    Err(Failure::Fatal { .. } | Failure::Transient { .. }) => None,
+                };
+                landed[index] = Some(Landed { answer, at, wait });
+            }
+        });
+        let mut noted = HashSet::new();
+        for (request, landed) in requests.iter().zip(&mut landed) {
+            if let Some(landed) = landed
+                && landed.wait.is_some()
+            {
+                let first = noted.insert(request.host);
+                landed.wait = first.then(|| self.due(request.host, landed.at));
+            }
+        }
+        landed
+    }
+
     /// The later of `next` and the end of `host`'s cooldown.
     fn due(&self, host: &str, next: SystemTime) -> SystemTime {
         let cooldown = self.hosts.get(host).and_then(|cooldown| cooldown.until);
@@ -666,14 +829,16 @@ impl Schedule {
         reset
     }
 
-    /// Sets `host`'s cooldown after a successful call to `until`, which it returns.
+    /// Extends `host`'s cooldown after a successful call to `until`, which it returns.
     fn pause(&mut self, host: &str, until: Option<SystemTime>) -> Option<SystemTime> {
-        self.hosts.entry(host.to_owned()).or_default().until = until;
+        let cooldown = self.hosts.entry(host.to_owned()).or_default();
+        // A rate limit that landed first may hold the host for longer.
+        cooldown.until = cooldown.until.max(until);
         until
     }
 
-    /// Records `call` failing at `now`: a rate limit cools its host down, a transient failure is
-    /// retried until the give-up count, and anything else ends the run.
+    /// Records `call` failing at `now`: a rate limit waits out its host's cooldown, a transient
+    /// failure is retried until the give-up count, and anything else ends the run.
     fn failed(
         &mut self,
         attempts: &mut Attempts,
@@ -684,12 +849,7 @@ impl Schedule {
     ) -> Fallout {
         match failure {
             Failure::TimedOut => Fallout::Deadline,
-            Failure::RateLimited { hints, .. } => {
-                if let Some(until) = self.rate_limited(call.host, hints, now) {
-                    notify_wait(stderr, call.host, until);
-                }
-                Fallout::Retry
-            }
+            Failure::RateLimited { .. } => Fallout::Retry,
             Failure::Transient { hints, message, .. }
                 if attempts.failures + 1 < self.give_up_after =>
             {
@@ -704,7 +864,7 @@ impl Schedule {
     }
 
     /// When the host may be called again: a `retry-after` above zero, the quota reset, or a
-    /// doubling backoff; `once` holds nothing.
+    /// doubling backoff, which calls limited together share; `once` holds nothing.
     fn rate_limited(&mut self, host: &str, hints: Hints, now: SystemTime) -> Option<SystemTime> {
         if self.once {
             return None;
@@ -715,7 +875,8 @@ impl Schedule {
             .filter(|after| !after.is_zero())
             .map(|after| now + after)
             .or(refill(hints, now));
-        let until = named.unwrap_or_else(|| {
+        let held = cooldown.until.filter(|until| *until > now);
+        let until = named.max(held).unwrap_or_else(|| {
             let doublings = 2u32.saturating_pow(cooldown.backoffs);
             cooldown.backoffs += 1;
             now + RATE_LIMIT_WAIT
@@ -842,14 +1003,13 @@ fn wrote(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
-    use std::collections::VecDeque;
     use std::fs::{self, File};
     use std::io;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use serde_json::{Value, json};
 
@@ -857,45 +1017,60 @@ mod tests {
     use crate::envelope::{BRIEF_BODY_CHARS, Forge};
     use crate::exec::{Output, Script};
     use crate::forge::{
-        Absence, Account, Assessment, Merge, Poll, TargetKind, TargetState, check, octocat, on,
-        poll,
+        Absence, Account, Assessment, Merge, TargetKind, TargetState, check, octocat, on, poll,
     };
     use crate::out_file::OutFile;
     use crate::reference::{self, Locus, Reference};
 
     const ENTERPRISE: &str = "https://ghe.example.com/o/r/pull/3";
+    const HOST: &str = "github.com";
     const ISSUE: &str = "https://github.com/o/r/issues/7";
     const JOB: &str = "https://gitlab.com/g/p/-/jobs/4";
     const NODE_ID: &str = "PR_1";
     const OTHER: &str = "https://github.com/o/r/pull/2";
     const SETTLED: &str = "colour=green,red,amber";
+    /// How long a poll waits for another in flight beside it before failing its test.
+    const SIBLING_LIMIT: Duration = Duration::from_secs(10);
     const STARTED: u64 = 1_792_523_957;
     const URL: &str = "https://github.com/o/r/pull/1";
     const VIEWER_ID: &str = "U_1";
 
-    struct FakeClock(Cell<SystemTime>);
+    struct FakeClock(Mutex<SystemTime>);
 
     impl Clock for FakeClock {
         fn now(&self) -> SystemTime {
-            self.0.get()
+            *self.0.lock().unwrap()
         }
 
         fn sleep_until(&self, until: SystemTime) {
-            self.0.set(self.0.get().max(until));
+            let mut now = self.0.lock().unwrap();
+            *now = until.max(*now);
         }
     }
 
-    type Step = Box<dyn FnOnce(&Target, &FakeClock) -> Result<(Poll, Hints), Failure>>;
+    /// The target a poll must name, and its answer.
+    type Step = (
+        &'static str,
+        Box<dyn FnOnce(&FakeClock) -> Result<(Poll, Hints), Failure> + Send>,
+    );
 
     struct FakeBackend<'a> {
         clock: &'a FakeClock,
         /// Each call's target and its time in seconds since the run started.
-        log: RefCell<Vec<(String, u64)>>,
-        polls: RefCell<VecDeque<Step>>,
-        /// What `resolve` answers, each `Ok` its success's hints, before succeeding without any.
-        resolves: RefCell<VecDeque<Result<Hints, Failure>>>,
-        /// What `viewer` answers, as `resolves` does.
-        viewers: RefCell<VecDeque<Result<Hints, Failure>>>,
+        log: Mutex<Vec<(String, u64)>>,
+        polls: Mutex<Vec<Step>>,
+        /// What `resolve` answers for a name as given, each `Ok` its success's hints, before
+        /// succeeding without any.
+        resolves: Mutex<Vec<(&'static str, Result<Hints, Failure>)>>,
+        /// What `viewer` answers for a host, as `resolves` does.
+        viewers: Mutex<Vec<(&'static str, Result<Hints, Failure>)>>,
+    }
+
+    /// Takes the first answer scripted for `key`.
+    fn take<A>(script: &Mutex<Vec<(&'static str, A)>>, key: &str) -> Option<A> {
+        let mut script = script.lock().unwrap();
+        let index = script.iter().position(|(scripted, _)| *scripted == key)?;
+        Some(script.remove(index).1)
     }
 
     impl Backend for FakeBackend<'_> {
@@ -904,11 +1079,7 @@ mod tests {
             reference: &Reference,
             _: Option<SystemTime>,
         ) -> Result<(Target, Hints), Failure> {
-            let hints = self
-                .resolves
-                .borrow_mut()
-                .pop_front()
-                .unwrap_or(Ok(Hints::default()))?;
+            let hints = take(&self.resolves, &reference.given).unwrap_or(Ok(Hints::default()))?;
             let Reference {
                 forge,
                 host,
@@ -946,18 +1117,14 @@ mod tests {
 
         fn poll(&self, target: &Target, _: Option<SystemTime>) -> Result<(Poll, Hints), Failure> {
             self.log
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push((target.url.clone(), elapsed(self.clock)));
-            let step = self.polls.borrow_mut().pop_front();
-            step.expect("unexpected poll")(target, self.clock)
+            take(&self.polls, &target.url).expect("unexpected poll")(self.clock)
         }
 
-        fn viewer(&self, _: &str, _: Option<SystemTime>) -> Result<(String, Hints), Failure> {
-            let hints = self
-                .viewers
-                .borrow_mut()
-                .pop_front()
-                .unwrap_or(Ok(Hints::default()))?;
+        fn viewer(&self, host: &str, _: Option<SystemTime>) -> Result<(String, Hints), Failure> {
+            let hints = take(&self.viewers, host).unwrap_or(Ok(Hints::default()))?;
             Ok((VIEWER_ID.to_owned(), hints))
         }
     }
@@ -965,13 +1132,16 @@ mod tests {
     impl Drop for FakeBackend<'_> {
         fn drop(&mut self) {
             if !std::thread::panicking() {
-                assert!(self.polls.borrow().is_empty(), "polls left in the script");
                 assert!(
-                    self.resolves.borrow().is_empty(),
+                    self.polls.lock().unwrap().is_empty(),
+                    "polls left in the script"
+                );
+                assert!(
+                    self.resolves.lock().unwrap().is_empty(),
                     "resolves left in the script"
                 );
                 assert!(
-                    self.viewers.borrow().is_empty(),
+                    self.viewers.lock().unwrap().is_empty(),
                     "viewers left in the script"
                 );
             }
@@ -1040,17 +1210,15 @@ mod tests {
 
     /// A step that takes `seconds` of the fake clock before answering.
     fn slow(url: &'static str, seconds: u64, result: Result<(Poll, Hints), Failure>) -> Step {
-        Box::new(move |target, clock| {
+        let answer = move |clock: &FakeClock| {
             clock.sleep_until(clock.now() + Duration::from_secs(seconds));
-            step(url, result)(target, clock)
-        })
+            result
+        };
+        (url, Box::new(answer))
     }
 
     fn step(url: &'static str, result: Result<(Poll, Hints), Failure>) -> Step {
-        Box::new(move |target, _| {
-            assert_eq!(target.url, url);
-            result
-        })
+        (url, Box::new(move |_| result))
     }
 
     fn auth_failure() -> Failure {
@@ -1123,18 +1291,18 @@ mod tests {
     /// The answers of the calls before the first poll.
     #[derive(Default)]
     struct Startup {
-        resolves: Vec<Result<Hints, Failure>>,
-        viewers: Vec<Result<Hints, Failure>>,
+        resolves: Vec<(&'static str, Result<Hints, Failure>)>,
+        viewers: Vec<(&'static str, Result<Hints, Failure>)>,
     }
 
     fn run_into(args: &Args, startup: Startup, polls: Vec<Step>, stdout: &mut impl Write) -> Ran {
-        let clock = FakeClock(Cell::new(start()));
+        let clock = FakeClock(Mutex::new(start()));
         let backend = FakeBackend {
             clock: &clock,
-            log: RefCell::default(),
-            polls: RefCell::new(polls.into()),
-            resolves: RefCell::new(startup.resolves.into()),
-            viewers: RefCell::new(startup.viewers.into()),
+            log: Mutex::default(),
+            polls: Mutex::new(polls),
+            resolves: Mutex::new(startup.resolves),
+            viewers: Mutex::new(startup.viewers),
         };
         let mut stderr = Vec::new();
         let code = run(
@@ -1149,10 +1317,12 @@ mod tests {
             stdout,
             &mut stderr,
         );
+        let mut polls = mem::take(&mut *backend.log.lock().unwrap());
+        polls.sort_by_key(|(url, second)| (*second, url.clone()));
         Ran {
             code,
             ended: elapsed(&clock),
-            polls: backend.log.take(),
+            polls,
             stderr: String::from_utf8(stderr).unwrap(),
         }
     }
@@ -1221,13 +1391,13 @@ mod tests {
     fn each_target_is_resolved_and_polled_by_its_forges_backend() {
         let sandbox = Sandbox::new("routing");
         let merge_request = "https://gitlab.com/g/sub/p/-/merge_requests/4";
-        let clock = FakeClock(Cell::new(start()));
+        let clock = FakeClock(Mutex::new(start()));
         let backend = |polls: Vec<Step>| FakeBackend {
             clock: &clock,
-            log: RefCell::default(),
-            polls: RefCell::new(polls.into()),
-            resolves: RefCell::default(),
-            viewers: RefCell::default(),
+            log: Mutex::default(),
+            polls: Mutex::new(polls),
+            resolves: Mutex::default(),
+            viewers: Mutex::default(),
         };
         let github = backend(vec![returns(URL, poll(&[]))]);
         let gitlab = backend(vec![returns(merge_request, poll(&[]))]);
@@ -1247,8 +1417,8 @@ mod tests {
         );
 
         assert_eq!(code.unwrap(), 3);
-        assert_eq!(github.log.take(), [(URL.to_owned(), 0)]);
-        assert_eq!(gitlab.log.take(), [(merge_request.to_owned(), 0)]);
+        assert_eq!(*github.log.lock().unwrap(), [(URL.to_owned(), 0)]);
+        assert_eq!(*gitlab.log.lock().unwrap(), [(merge_request.to_owned(), 0)]);
     }
 
     #[test]
@@ -1294,20 +1464,25 @@ mod tests {
     }
 
     #[test]
-    fn a_first_run_saves_its_baseline_before_polling_again() {
+    fn a_first_run_saves_its_baseline_while_another_call_is_in_flight() {
         let sandbox = Sandbox::new("baseline-at-once");
         let snapshot = sandbox.snapshot();
-        let check = Box::new(move |_: &Target, _: &FakeClock| {
+        let check = move |_: &FakeClock| {
+            let started = Instant::now();
+            while !snapshot.exists() {
+                assert!(started.elapsed() < SIBLING_LIMIT, "no baseline saved");
+                thread::yield_now();
+            }
             assert_eq!(
                 saved(&snapshot)["targets"][URL]["snapshot"],
                 json!(poll(&["1"]))
             );
             Err(Failure::TimedOut)
-        });
+        };
 
         let (code, envelope) = watch(
-            &args(&[URL], &sandbox.snapshot(), Some(600)),
-            vec![returns(URL, poll(&["1"])), check],
+            &args(&[URL, OTHER], &sandbox.snapshot(), Some(600)),
+            vec![returns(URL, poll(&["1"])), (OTHER, Box::new(check))],
         );
 
         assert_eq!(code, 3);
@@ -1614,13 +1789,13 @@ mod tests {
                 Ok(Output::exited(0, "glpat-x\n")),
             ),
         ]);
-        let clock = FakeClock(Cell::new(start()));
+        let clock = FakeClock(Mutex::new(start()));
         let backend = FakeBackend {
             clock: &clock,
-            log: RefCell::default(),
-            polls: RefCell::default(),
-            resolves: RefCell::default(),
-            viewers: RefCell::default(),
+            log: Mutex::default(),
+            polls: Mutex::default(),
+            resolves: Mutex::default(),
+            viewers: Mutex::default(),
         };
         let mut stdout = Vec::new();
 
@@ -2019,13 +2194,17 @@ mod tests {
             None,
         );
 
-        let (code, envelope) = watch(
-            &args,
-            vec![
-                returns(OTHER, poll(&["1", "3"])),
-                returns(URL, poll(&["1", "2"])),
-            ],
-        );
+        let (answered, wait) = mpsc::channel();
+        let last = move |_: &FakeClock| {
+            wait.recv_timeout(SIBLING_LIMIT).unwrap();
+            Ok((poll(&["1", "3"]), Hints::default()))
+        };
+        let first = move |_: &FakeClock| {
+            answered.send(()).unwrap();
+            Ok((poll(&["1", "2"]), Hints::default()))
+        };
+
+        let (code, envelope) = watch(&args, vec![(OTHER, Box::new(last)), (URL, Box::new(first))]);
 
         assert_eq!(code, 0);
         let events: Vec<_> = envelope["events"]
@@ -2301,8 +2480,8 @@ mod tests {
 
         let startup = Startup {
             resolves: vec![
-                Err(transient("HTTP 502")),
-                Err(rate_limited(retry_after(100))),
+                (URL, Err(transient("HTTP 502"))),
+                (URL, Err(rate_limited(retry_after(100)))),
             ],
             ..Startup::default()
         };
@@ -2328,7 +2507,7 @@ mod tests {
     fn ten_failed_resolutions_give_up_naming_the_target_as_given() {
         let sandbox = Sandbox::new("startup-give-up");
         let startup = Startup {
-            resolves: (0..10).map(|_| Err(transient("HTTP 502"))).collect(),
+            resolves: (0..10).map(|_| (URL, Err(transient("HTTP 502")))).collect(),
             ..Startup::default()
         };
 
@@ -2345,7 +2524,7 @@ mod tests {
         let sandbox = Sandbox::new("startup-timeout");
 
         let startup = Startup {
-            resolves: vec![Err(rate_limited(retry_after(100)))],
+            resolves: vec![(URL, Err(rate_limited(retry_after(100))))],
             ..Startup::default()
         };
 
@@ -2365,7 +2544,7 @@ mod tests {
         let sandbox = Sandbox::new("startup-other-hosts");
         seed(&sandbox.snapshot(), ENTERPRISE, "PR_3", &["1"]);
         let startup = Startup {
-            resolves: vec![Err(rate_limited(retry_after(3600))), Ok(Hints::default())],
+            resolves: vec![(URL, Err(rate_limited(retry_after(3600))))],
             ..Startup::default()
         };
 
@@ -2386,24 +2565,16 @@ mod tests {
     #[test]
     fn a_name_resolving_late_to_a_tracked_url_moves_it_to_its_first_occurrence() {
         let sandbox = Sandbox::new("late-merge");
+        let renamed = "http://github.com/o/r/pull/2";
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
         seed(&sandbox.snapshot(), OTHER, "PR_2", &["1"]);
         let startup = Startup {
-            resolves: vec![
-                Err(transient("HTTP 502")),
-                Ok(Hints::default()),
-                Ok(Hints::default()),
-                Ok(Hints::default()),
-            ],
+            resolves: vec![(renamed, Err(transient("HTTP 502")))],
             ..Startup::default()
         };
 
         let traced = trace_starting(
-            &args(
-                &["http://github.com/o/r/pull/2", URL, OTHER],
-                &sandbox.snapshot(),
-                None,
-            ),
+            &args(&[renamed, URL, OTHER], &sandbox.snapshot(), None),
             startup,
             vec![
                 returns(URL, poll(&["1"])),
@@ -2432,10 +2603,13 @@ mod tests {
         let sandbox = Sandbox::new("startup-spent");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
         let startup = Startup {
-            resolves: vec![Ok(Hints {
-                reset: Some(at(300)),
-                ..Hints::default()
-            })],
+            resolves: vec![(
+                URL,
+                Ok(Hints {
+                    reset: Some(at(300)),
+                    ..Hints::default()
+                }),
+            )],
             ..Startup::default()
         };
 
@@ -2454,7 +2628,7 @@ mod tests {
         let sandbox = Sandbox::new("startup-retry-after");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
         let startup = Startup {
-            resolves: vec![Ok(retry_after(90))],
+            resolves: vec![(URL, Ok(retry_after(90)))],
             ..Startup::default()
         };
 
@@ -2531,7 +2705,7 @@ mod tests {
     fn timeout_zero_polls_once_whatever_a_resolution_asks_to_wait() {
         let sandbox = Sandbox::new("startup-once");
         let startup = Startup {
-            resolves: vec![Ok(retry_after(90))],
+            resolves: vec![(URL, Ok(retry_after(90)))],
             ..Startup::default()
         };
 
@@ -2563,7 +2737,7 @@ mod tests {
             ..octocat()
         });
         let startup = Startup {
-            viewers: vec![Err(rate_limited(retry_after(3600))), Ok(Hints::default())],
+            viewers: vec![(HOST, Err(rate_limited(retry_after(3600))))],
             ..Startup::default()
         };
 
@@ -2585,7 +2759,7 @@ mod tests {
             ..args(&["http://github.com/o/r/pull/1"], &sandbox.snapshot(), None)
         };
         let startup = Startup {
-            viewers: vec![Err(auth_failure())],
+            viewers: vec![(HOST, Err(auth_failure()))],
             ..Startup::default()
         };
 
@@ -2609,7 +2783,7 @@ mod tests {
             ..octocat()
         });
         let startup = Startup {
-            viewers: vec![Err(rate_limited(retry_after(100)))],
+            viewers: vec![(HOST, Err(rate_limited(retry_after(100))))],
             ..Startup::default()
         };
 
@@ -2624,7 +2798,7 @@ mod tests {
         let sandbox = Sandbox::new("startup-backoff");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
         let startup = Startup {
-            resolves: vec![Err(rate_limited(Hints::default()))],
+            resolves: vec![(URL, Err(rate_limited(Hints::default())))],
             ..Startup::default()
         };
 
@@ -2720,6 +2894,33 @@ mod tests {
     }
 
     #[test]
+    fn rate_limits_landing_together_share_one_backoff_that_a_sibling_success_keeps() {
+        let sandbox = Sandbox::new("limited-together");
+        seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
+        let third = "https://github.com/o/r/pull/3";
+        let limited = |url| fails(url, rate_limited(Hints::default()));
+
+        let traced = trace(
+            &args(&[URL, OTHER, third], &sandbox.snapshot(), None),
+            vec![
+                limited(URL),
+                limited(OTHER),
+                returns(third, poll(&["1"])),
+                returns(URL, poll(&["1", "2"])),
+                returns(OTHER, poll(&["1"])),
+                returns(third, poll(&["1"])),
+            ],
+        );
+
+        assert!(woke(&traced));
+        assert_eq!(seconds(&traced), [0, 0, 0, 60, 60, 60]);
+        assert_eq!(
+            traced.stderr,
+            "babysit: rate limited on github.com, waiting until 2026-10-20T19:20:17Z\n"
+        );
+    }
+
+    #[test]
     fn a_rate_limit_that_names_its_wait_leaves_the_backoff_at_60s() {
         let sandbox = Sandbox::new("named-wait");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
@@ -2794,8 +2995,8 @@ mod tests {
         assert_eq!(
             polls,
             [
-                (URL, 0),
                 (ENTERPRISE, 0),
+                (URL, 0),
                 (ENTERPRISE, 30),
                 (ENTERPRISE, 60),
                 (ENTERPRISE, 90),
@@ -3033,7 +3234,7 @@ mod tests {
         let sandbox = Sandbox::new("met-pending");
         let args = with_conditions(args(&[URL, OTHER], &sandbox.snapshot(), None), &[SETTLED]);
         let startup = Startup {
-            resolves: vec![Ok(Hints::default()), Err(transient("timeout"))],
+            resolves: vec![(OTHER, Err(transient("timeout")))],
             ..Startup::default()
         };
 

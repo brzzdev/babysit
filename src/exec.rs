@@ -1,5 +1,6 @@
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,7 +29,7 @@ pub enum Limit {
 
 /// Runs an external command to completion, killing it at the run's wall-clock `deadline` or once it
 /// has run for the call limit, whichever comes first.
-pub trait Exec {
+pub trait Exec: Sync {
     fn run(
         &self,
         program: &str,
@@ -39,12 +40,16 @@ pub trait Exec {
 
 pub struct SystemExec {
     call_limit: Duration,
+    /// Held while a child starts. macOS can't make a pipe close-on-exec in one step, so a child
+    /// starting in between would inherit another's and hold it open.
+    spawning: Mutex<()>,
 }
 
 impl Default for SystemExec {
     fn default() -> Self {
         Self {
             call_limit: CALL_LIMIT,
+            spawning: Mutex::default(),
         }
     }
 }
@@ -65,7 +70,10 @@ impl Exec for SystemExec {
         for variable in TERMINAL_FORCING {
             command.env_remove(variable);
         }
-        let mut child = command.spawn().map_err(Error::Io)?;
+        let mut child = {
+            let _spawning = self.spawning.lock().unwrap_or_else(PoisonError::into_inner);
+            command.spawn().map_err(Error::Io)?
+        };
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
         let call_limit = Instant::now() + self.call_limit;
@@ -114,14 +122,14 @@ fn collect(drained: JoinHandle<Vec<u8>>) -> String {
 /// A fake `Exec` that answers an ordered script of calls, asserting each call's command line.
 #[cfg(test)]
 pub struct Script {
-    calls: std::cell::RefCell<std::collections::VecDeque<(String, Result<Output, Error>)>>,
+    calls: Mutex<std::collections::VecDeque<(String, Result<Output, Error>)>>,
 }
 
 #[cfg(test)]
 impl Script {
     pub fn new(calls: impl IntoIterator<Item = (String, Result<Output, Error>)>) -> Self {
         Self {
-            calls: std::cell::RefCell::new(calls.into_iter().collect()),
+            calls: Mutex::new(calls.into_iter().collect()),
         }
     }
 }
@@ -148,7 +156,8 @@ impl Exec for Script {
         let command_line = [&[program], args].concat().join(" ");
         let (expected, result) = self
             .calls
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .pop_front()
             .unwrap_or_else(|| panic!("unexpected call: {command_line}"));
         assert_eq!(command_line, expected);
@@ -160,7 +169,10 @@ impl Exec for Script {
 impl Drop for Script {
     fn drop(&mut self) {
         if !thread::panicking() {
-            assert!(self.calls.borrow().is_empty(), "calls left in the script");
+            assert!(
+                self.calls.lock().unwrap().is_empty(),
+                "calls left in the script"
+            );
         }
     }
 }
@@ -231,6 +243,7 @@ mod tests {
     fn kills_a_call_past_the_call_limit() {
         let exec = SystemExec {
             call_limit: Duration::from_millis(200),
+            ..SystemExec::default()
         };
         let started = Instant::now();
 
