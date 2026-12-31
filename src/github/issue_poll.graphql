@@ -3,7 +3,6 @@ query (
   $comments: Boolean = true
   $commentsAfter: String
   $recent: Boolean = false
-  $recentAfter: String
 ) {
   node(id: $id) {
     ... on Issue {
@@ -34,15 +33,8 @@ query (
           ...comment
         }
       }
-      recent: comments(
-        first: 100
-        after: $recentAfter
-        orderBy: { field: UPDATED_AT, direction: DESC }
-      ) @include(if: $recent) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
+      recent: comments(first: 100, orderBy: { field: UPDATED_AT, direction: DESC })
+        @include(if: $recent) {
         nodes {
           updatedAt
           ...comment

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::mem;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -397,17 +396,11 @@ impl<E: Exec> GitHub<'_, E> {
     }
 }
 
-/// The comments outside threads. Where a full walk takes more than a page, the recently updated
-/// ones are merged into the known ones instead, and walked in full only if the count disagrees.
+/// The comments outside threads. Where a full walk takes more than a page, one page of the recently
+/// updated ones is merged into the known ones instead, and the walk runs only if that falls short.
 enum Comments<'a> {
     Merged(Vec<Comment>),
-    Recent {
-        known: &'a [Comment],
-        pages: Paged<RecentNode>,
-        since: String,
-        /// The count on the pages so far.
-        total: Option<usize>,
-    },
+    Recent { known: &'a [Comment], since: String },
     Walked(Paged<CommentNode>),
 }
 
@@ -417,12 +410,7 @@ impl<'a> Comments<'a> {
         if known.len() <= COMMENTS_PER_PAGE {
             return Self::walk();
         }
-        recent_since(known).map_or_else(Self::walk, |since| Self::Recent {
-            known,
-            pages: Paged::new(Forge::GitHub, "recent"),
-            since,
-            total: None,
-        })
+        recent_since(known).map_or_else(Self::walk, |since| Self::Recent { known, since })
     }
 
     fn walk() -> Self {
@@ -441,10 +429,7 @@ impl<'a> Comments<'a> {
         let skip_walk = ("-F", "comments=false".to_owned());
         match self {
             Self::Merged(_) => vec![skip_walk],
-            Self::Recent { pages, .. } => [skip_walk, ("-F", "recent=true".to_owned())]
-                .into_iter()
-                .chain(pages.variable())
-                .collect(),
+            Self::Recent { .. } => vec![skip_walk, ("-F", "recent=true".to_owned())],
             Self::Walked(pages) => pages.variable().into_iter().collect(),
         }
     }
@@ -454,36 +439,18 @@ impl<'a> Comments<'a> {
         walked: Option<Connection<CommentNode>>,
         recent: Option<RecentPage>,
     ) -> Result<(), Failure> {
-        let (known, pages, since, total) = match self {
+        let (known, since) = match self {
             Self::Merged(_) => return Ok(()),
-            Self::Recent {
-                known,
-                pages,
-                since,
-                total,
-            } => (known, pages, since, total),
+            Self::Recent { known, since } => (known, since),
             Self::Walked(pages) => return pages.take(walked),
         };
-        let (connection, count) = recent
-            .map(|page| (page.connection, page.total_count))
-            .unzip();
-        pages.take(connection)?;
-        // A comment posted between pages can hide an earlier deletion from the last page's count.
-        if total.is_some() && *total != count {
-            *self = Self::walk();
-            return Ok(());
-        }
-        *total = count;
-        let overlaps = pages
-            .nodes
+        let RecentPage { nodes, total_count } =
+            recent.ok_or_else(|| transient("the recent connection came back null"))?;
+        let reaches = nodes
             .last()
             .is_some_and(|oldest| oldest.updated_at < *since);
-        if !overlaps && !pages.done() {
-            return Ok(());
-        }
-        let recent = mem::take(&mut pages.nodes);
-        *self = merge(known, recent)
-            .filter(|merged| Some(merged.len()) == count)
+        *self = merge(known, nodes)
+            .filter(|merged| reaches && merged.len() == total_count)
             .map_or_else(Self::walk, Self::Merged);
         Ok(())
     }
@@ -497,14 +464,16 @@ impl<'a> Comments<'a> {
     }
 }
 
-/// The time a fetch must reach back to for every change `known` lacks.
+/// The time a page must reach back to for every change `known` lacks, or `None` where `known`
+/// alone has a page of changes since then.
 fn recent_since(known: &[Comment]) -> Option<String> {
-    let newest = known
+    let changed = known
         .iter()
-        .map(|comment| comment.edited_at.as_ref().unwrap_or(&comment.at))
-        .max()?;
-    let since = parse_rfc3339(newest)?.checked_sub(RECENT_OVERLAP)?;
-    Some(rfc3339(since))
+        .map(|comment| comment.edited_at.as_ref().unwrap_or(&comment.at));
+    let newest = changed.clone().max()?;
+    let since = rfc3339(parse_rfc3339(newest)?.checked_sub(RECENT_OVERLAP)?);
+    let filled = changed.filter(|at| **at >= since).count() >= COMMENTS_PER_PAGE;
+    (!filled).then_some(since)
 }
 
 /// `known` with each `recent` comment added or replaced, in the order GitHub walks them: by id,
@@ -661,12 +630,11 @@ struct IssuePage {
     recent: Option<RecentPage>,
 }
 
-/// A page of comments, the latest updated first.
+/// The latest updated comments, newest first.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecentPage {
-    #[serde(flatten)]
-    connection: Connection<RecentNode>,
+    nodes: Vec<RecentNode>,
     total_count: usize,
 }
 
@@ -1772,85 +1740,89 @@ mod tests {
         graphql(ISSUE_POLL_QUERY, &variables, &stdout)
     }
 
+    fn edited() -> Value {
+        let mut node = unedited(1000);
+        node["body"] = "edited".into();
+        node["editor"] = node["author"].clone();
+        node["lastEditedAt"] = "2026-10-19T19:30:00Z".into();
+        node["updatedAt"] = "2026-10-19T19:30:00Z".into();
+        node
+    }
+
+    fn recent_page(
+        nodes: impl IntoIterator<Item = Value>,
+        total: usize,
+    ) -> (String, Result<Output, exec::Error>) {
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        issue_page(
+            " -F comments=false -F recent=true",
+            "recent",
+            &json!({ "nodes": nodes, "totalCount": total }),
+        )
+    }
+
+    fn walked_pages(
+        nodes: impl IntoIterator<Item = Value>,
+    ) -> Vec<(String, Result<Output, exec::Error>)> {
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        let (first, second) = nodes.split_at(COMMENTS_PER_PAGE);
+        let page = |nodes: &[Value], more: bool| {
+            let page_info = json!({ "endCursor": "WALK", "hasNextPage": more });
+            json!({ "nodes": nodes, "pageInfo": page_info })
+        };
+        vec![
+            issue_page("", "comments", &page(first, true)),
+            issue_page(" -f commentsAfter=WALK", "comments", &page(second, false)),
+        ]
+    }
+
+    fn poll_past_a_page(
+        recent: (String, Result<Output, exec::Error>),
+        walk: Vec<(String, Result<Output, exec::Error>)>,
+    ) -> Vec<Comment> {
+        let exec = Script::new([recent].into_iter().chain(walk));
+        let polled = GitHub::new(&exec).poll(&issue(), Some(&past_a_page()), None);
+        polled.unwrap().0.comments
+    }
+
     #[test]
     fn an_edit_to_the_oldest_comment_is_merged_from_the_recently_updated_ones() {
-        let known = past_a_page();
-        let mut edited = unedited(1000);
-        edited["body"] = "edited".into();
-        edited["editor"] = edited["author"].clone();
-        edited["lastEditedAt"] = "2026-10-19T19:30:00Z".into();
-        edited["updatedAt"] = "2026-10-19T19:30:00Z".into();
-        let mut overlap: Vec<_> = (1077..1090).rev().map(unedited).collect();
-        overlap.extend([edited, unedited(1076), unedited(1075)]);
-        let exec = Script::new([
-            issue_page(
-                " -F comments=false -F recent=true",
-                "recent",
-                &json!({
-                    "nodes": (1090..=1100).rev().map(unedited).collect::<Vec<_>>(),
-                    "pageInfo": { "endCursor": "RECENT_1", "hasNextPage": true },
-                    "totalCount": 101,
-                }),
-            ),
-            issue_page(
-                " -F comments=false -F recent=true -f recentAfter=RECENT_1",
-                "recent",
-                &json!({
-                    "nodes": overlap,
-                    "pageInfo": { "endCursor": "RECENT_2", "hasNextPage": true },
-                    "totalCount": 101,
-                }),
-            ),
-        ]);
+        let newer = (1077..=1100).rev().map(unedited);
+        let recent = newer.chain([edited(), unedited(1076), unedited(1075)]);
 
-        let polled = GitHub::new(&exec).poll(&issue(), Some(&known), None);
+        let comments = poll_past_a_page(recent_page(recent, 101), Vec::new());
 
-        let bodies = |poll: &Poll| -> Vec<_> {
-            let comments = poll.comments.iter();
-            comments.map(|comment| comment.body.clone()).collect()
+        let bodies = |comments: &[Comment]| -> Vec<_> {
+            comments
+                .iter()
+                .map(|comment| comment.body.clone())
+                .collect()
         };
-        let (poll, _) = polled.unwrap();
-        let mut expected = bodies(&known);
+        let mut expected = bodies(&past_a_page().comments);
         expected[0] = "edited".to_owned();
-        assert_eq!(bodies(&poll), expected);
-        assert_eq!(poll.comments[0].editor, Some(brzzdev()));
+        assert_eq!(bodies(&comments), expected);
+        assert_eq!(comments[0].editor, Some(brzzdev()));
     }
 
     #[test]
     fn a_comment_count_the_recent_ones_do_not_explain_walks_every_comment() {
-        let exec = Script::new([
-            issue_page(
-                " -F comments=false -F recent=true",
-                "recent",
-                &json!({
-                    "nodes": (1075..=1101).rev().map(unedited).collect::<Vec<_>>(),
-                    "pageInfo": { "endCursor": "RECENT_1", "hasNextPage": true },
-                    "totalCount": 101,
-                }),
-            ),
-            issue_page(
-                "",
-                "comments",
-                &json!({
-                    "nodes": (1001..=1100).map(unedited).collect::<Vec<_>>(),
-                    "pageInfo": { "endCursor": "WALK_1", "hasNextPage": true },
-                }),
-            ),
-            issue_page(
-                " -f commentsAfter=WALK_1",
-                "comments",
-                &json!({
-                    "nodes": [unedited(1101)],
-                    "pageInfo": { "endCursor": "WALK_2", "hasNextPage": false },
-                }),
-            ),
-        ]);
+        let comments = poll_past_a_page(
+            recent_page((1075..=1101).rev().map(unedited), 101),
+            walked_pages((1001..=1101).map(unedited)),
+        );
 
-        let polled = GitHub::new(&exec).poll(&issue(), Some(&past_a_page()), None);
-
-        let (poll, _) = polled.unwrap();
-        let ids = poll.comments.iter().map(|comment| comment.id.clone());
+        let ids = comments.into_iter().map(|comment| comment.id);
         assert!(ids.eq((1001..=1101).map(|id| id.to_string())));
+    }
+
+    #[test]
+    fn a_recent_page_that_stops_within_the_overlap_walks_every_comment() {
+        let comments = poll_past_a_page(
+            recent_page((1099..=1198).rev().map(unedited), 199),
+            walked_pages([edited()].into_iter().chain((1001..=1198).map(unedited))),
+        );
+
+        assert_eq!(comments[0].body, "edited");
     }
 
     #[test]
