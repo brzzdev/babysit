@@ -6,6 +6,7 @@ query (
   $commentsAfter: String
   $dismissals: Boolean = true
   $dismissalsAfter: String
+  $recent: Boolean = false
   $reviews: Boolean = true
   $reviewsAfter: String
   $rules: Boolean = true
@@ -163,6 +164,14 @@ query (
             }
           }
         }
+      }
+      recent: comments(first: 100, orderBy: { field: UPDATED_AT, direction: DESC })
+        @include(if: $recent) {
+        nodes {
+          updatedAt
+          ...comment
+        }
+        totalCount
       }
       reviews(first: 100, after: $reviewsAfter) @include(if: $reviews) {
         pageInfo {

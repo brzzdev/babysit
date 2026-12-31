@@ -567,11 +567,12 @@ isn't retried: it ends the run.
 The calls due in a round are made together, up to 16 at once to one host, and babysit acts on them
 once all have answered. A failure stops none of them, so a wake in the same round wins: the run
 prints `woke` with `error: null`, and the failing target's entry stays unsaved, so the next run
-meets the error again. Each call to a CLI gets 60 seconds. A rate limit isn't a failure: babysit
-waits for the `retry-after` or the quota reset the forge names, or else backs off from 60 seconds,
-doubling up to 15 minutes, and notes the wait on stderr. A `retry-after` of 0 names no wait. That
-host's calls already in flight finish, sharing the longest wait if several are limited, and those
-not yet made wait too. Other hosts keep polling meanwhile.
+meets the error again. Each call to a CLI gets 60 seconds, and a poll that takes over an hour, as
+when the machine sleeps partway through, counts as a failed call. A rate limit isn't a failure:
+babysit waits for the `retry-after` or the quota reset the forge names, or else backs off from 60
+seconds, doubling up to 15 minutes, and notes the wait on stderr. A `retry-after` of 0 names no
+wait. That host's calls already in flight finish, sharing the longest wait if several are limited,
+and those not yet made wait too. Other hosts keep polling meanwhile.
 
 With `--timeout`, the run ends `timed_out` once the next call would be due past the deadline, or
 when the deadline kills a call in flight, unless the conditions were met first. `--timeout 0`

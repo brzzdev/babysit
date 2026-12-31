@@ -1,8 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 
+use crate::clock::{parse_rfc3339, rfc3339};
 use crate::envelope::{ErrorKind, Forge};
 use crate::exec::Exec;
 use crate::forge::{
@@ -16,6 +18,8 @@ use crate::response::{self, Response};
 const ACTION_REQUIRED: &str = "ACTION_REQUIRED";
 const BOT_SUFFIX: &str = "[bot]";
 const CLI: &str = "gh";
+/// The `first` of the queries' comment connections.
+const COMMENTS_PER_PAGE: usize = 100;
 const EXIT_AUTH: i32 = 4;
 /// The rollup and status-context state of a required check that has not reported.
 const EXPECTED: &str = "EXPECTED";
@@ -36,6 +40,8 @@ const POLL_QUERY: &str = concat!(
     include_str!("github/fragments.graphql"),
     include_str!("github/thread_fragments.graphql"),
 );
+/// How far before the newest known comment to look for changes the poll that saw it missed.
+const RECENT_OVERLAP: Duration = Duration::from_hours(24);
 const SECONDARY_RATE_LIMIT: &str = "secondary rate limit";
 const STATUS_FORBIDDEN: u16 = 403;
 const STATUS_GONE: u16 = 410;
@@ -140,12 +146,13 @@ impl<E: Exec> Backend for GitHub<'_, E> {
     fn poll(
         &self,
         target: &Target,
+        known: Option<&Poll>,
         deadline: Option<SystemTime>,
     ) -> Result<(Poll, Hints), Failure> {
         let mut hints = Hints::default();
         let polled = match target.kind {
-            TargetKind::ChangeRequest => self.poll_pages(target, deadline, &mut hints),
-            TargetKind::Issue => self.poll_issue(target, deadline, &mut hints),
+            TargetKind::ChangeRequest => self.poll_pages(target, known, deadline, &mut hints),
+            TargetKind::Issue => self.poll_issue(target, known, deadline, &mut hints),
             TargetKind::Job | TargetKind::Pipeline => unreachable!("{GITLAB_ONLY}"),
         };
         match polled {
@@ -167,15 +174,16 @@ impl<E: Exec> Backend for GitHub<'_, E> {
 }
 
 impl<E: Exec> GitHub<'_, E> {
-    /// Pages every connection to its end, failing the poll if the head moves between pages.
+    /// Pages every connection until it is complete, failing the poll if the head moves between pages.
     fn poll_pages(
         &self,
         target: &Target,
+        known: Option<&Poll>,
         deadline: Option<SystemTime>,
         hints: &mut Hints,
     ) -> Result<Poll, Failure> {
         let mut checks = Paged::new(Forge::GitHub, "checks");
-        let mut comments = Paged::new(Forge::GitHub, "comments");
+        let mut comments = Comments::new(known);
         let mut dismissals = Paged::new(Forge::GitHub, "dismissals");
         let mut reviews = Paged::new(Forge::GitHub, "reviews");
         let mut rules = Paged::new(Forge::GitHub, "rules");
@@ -194,7 +202,7 @@ impl<E: Exec> GitHub<'_, E> {
         {
             let mut variables = vec![("-f", format!("id={}", target.forge_id))];
             variables.extend(checks.variable());
-            variables.extend(comments.variable());
+            variables.extend(comments.variables());
             variables.extend(dismissals.variable());
             variables.extend(reviews.variable());
             variables.extend(rules.variable());
@@ -232,7 +240,7 @@ impl<E: Exec> GitHub<'_, E> {
                 Some((head, _)) => same_head(Forge::GitHub, head, &page.head_ref_oid)?,
             }
             checks.take(rollup.and_then(|rollup| rollup.contexts))?;
-            comments.take(page.comments)?;
+            comments.take(page.comments, page.recent)?;
             dismissals.take(page.dismissals)?;
             reviews.take(page.reviews)?;
             rules.take(page.base_ref.and_then(|base| base.rules))?;
@@ -262,7 +270,7 @@ impl<E: Exec> GitHub<'_, E> {
                 &suites.nodes,
                 required_checks(classic, rules.nodes).as_deref(),
             ),
-            comments: comments.nodes.into_iter().map(Comment::from).collect(),
+            comments: comments.into_comments(),
             head: Some(head),
             merge,
             reviews: reviews
@@ -278,21 +286,22 @@ impl<E: Exec> GitHub<'_, E> {
         })
     }
 
-    /// Pages the issue's comments to their end.
+    /// Pages the issue's comments until they are complete.
     fn poll_issue(
         &self,
         target: &Target,
+        known: Option<&Poll>,
         deadline: Option<SystemTime>,
         hints: &mut Hints,
     ) -> Result<Poll, Failure> {
-        let mut comments = Paged::new(Forge::GitHub, "comments");
+        let mut comments = Comments::new(known);
         loop {
             let mut variables = vec![("-f", format!("id={}", target.forge_id))];
-            variables.extend(comments.variable());
+            variables.extend(comments.variables());
             let page: IssuePage = self
                 .query(target, ISSUE_POLL_QUERY, &variables, deadline, hints)?
                 .ok_or_else(|| gone(target))?;
-            comments.take(Some(page.comments))?;
+            comments.take(page.comments, page.recent)?;
             if !comments.done() {
                 continue;
             }
@@ -300,7 +309,7 @@ impl<E: Exec> GitHub<'_, E> {
             let (state_changed_at, state_changed_by) = page.lifecycle.change();
             return Ok(Poll {
                 ci: None,
-                comments: comments.nodes.into_iter().map(Comment::from).collect(),
+                comments: comments.into_comments(),
                 head: None,
                 merge: None,
                 reviews: Vec::new(),
@@ -385,6 +394,99 @@ impl<E: Exec> GitHub<'_, E> {
         }
         Ok(reply)
     }
+}
+
+/// The comments outside threads. Where a full walk takes more than a page, one page of the recently
+/// updated ones is merged into the known ones instead, and the walk runs only if that falls short.
+enum Comments<'a> {
+    Merged(Vec<Comment>),
+    Recent { known: &'a [Comment], since: String },
+    Walked(Paged<CommentNode>),
+}
+
+impl<'a> Comments<'a> {
+    fn new(known: Option<&'a Poll>) -> Self {
+        let known = known.map_or(&[][..], |known| &known.comments);
+        if known.len() <= COMMENTS_PER_PAGE {
+            return Self::walk();
+        }
+        recent_since(known).map_or_else(Self::walk, |since| Self::Recent { known, since })
+    }
+
+    fn walk() -> Self {
+        Self::Walked(Paged::new(Forge::GitHub, "comments"))
+    }
+
+    fn done(&self) -> bool {
+        match self {
+            Self::Merged(_) => true,
+            Self::Recent { .. } => false,
+            Self::Walked(pages) => pages.done(),
+        }
+    }
+
+    fn variables(&self) -> Vec<(&'static str, String)> {
+        let skip_walk = ("-F", "comments=false".to_owned());
+        match self {
+            Self::Merged(_) => vec![skip_walk],
+            Self::Recent { .. } => vec![skip_walk, ("-F", "recent=true".to_owned())],
+            Self::Walked(pages) => pages.variable().into_iter().collect(),
+        }
+    }
+
+    fn take(
+        &mut self,
+        walked: Option<Connection<CommentNode>>,
+        recent: Option<RecentPage>,
+    ) -> Result<(), Failure> {
+        let (known, since) = match self {
+            Self::Merged(_) => return Ok(()),
+            Self::Recent { known, since } => (known, since),
+            Self::Walked(pages) => return pages.take(walked),
+        };
+        let RecentPage { nodes, total_count } =
+            recent.ok_or_else(|| transient("the recent connection came back null"))?;
+        let reaches = nodes
+            .last()
+            .is_some_and(|oldest| oldest.updated_at < *since);
+        *self = merge(known, nodes)
+            .filter(|merged| reaches && merged.len() == total_count)
+            .map_or_else(Self::walk, Self::Merged);
+        Ok(())
+    }
+
+    fn into_comments(self) -> Vec<Comment> {
+        match self {
+            Self::Merged(comments) => comments,
+            Self::Recent { .. } => unreachable!("a poll ends only once its comments are done"),
+            Self::Walked(pages) => pages.nodes.into_iter().map(Comment::from).collect(),
+        }
+    }
+}
+
+/// The time a page must reach back to for every change `known` lacks, or `None` where `known`
+/// alone has a page of changes since then.
+fn recent_since(known: &[Comment]) -> Option<String> {
+    let changed = known
+        .iter()
+        .map(|comment| comment.edited_at.as_ref().unwrap_or(&comment.at));
+    let newest = changed.clone().max()?;
+    let since = rfc3339(parse_rfc3339(newest)?.checked_sub(RECENT_OVERLAP)?);
+    let filled = changed.filter(|at| **at >= since).count() >= COMMENTS_PER_PAGE;
+    (!filled).then_some(since)
+}
+
+/// `known` with each `recent` comment added or replaced, in the order GitHub walks them: by id,
+/// since imported comments keep their original dates. `None` where an id isn't a number.
+fn merge(known: &[Comment], recent: Vec<RecentNode>) -> Option<Vec<Comment>> {
+    let recent = recent.into_iter().map(|node| Comment::from(node.comment));
+    let merged: Option<BTreeMap<_, _>> = known
+        .iter()
+        .cloned()
+        .chain(recent)
+        .map(|comment| Some((comment.id.parse::<u64>().ok()?, comment)))
+        .collect();
+    merged.map(|merged| merged.into_values().collect())
 }
 
 fn pacing(response: &Response) -> Hints {
@@ -494,6 +596,7 @@ struct PullRequestPage {
     comments: Option<Connection<CommentNode>>,
     dismissals: Option<Connection<DismissalNode>>,
     head_ref_oid: String,
+    recent: Option<RecentPage>,
     review_threads: Option<Connection<ThreadNode>>,
     reviews: Option<Connection<ReviewNode>>,
     #[serde(flatten)]
@@ -521,9 +624,26 @@ struct Lifecycle {
 
 #[derive(Deserialize)]
 struct IssuePage {
-    comments: Connection<CommentNode>,
+    comments: Option<Connection<CommentNode>>,
     #[serde(flatten)]
     lifecycle: Lifecycle,
+    recent: Option<RecentPage>,
+}
+
+/// The latest updated comments, newest first.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentPage {
+    nodes: Vec<RecentNode>,
+    total_count: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentNode {
+    #[serde(flatten)]
+    comment: CommentNode,
+    updated_at: String,
 }
 
 #[derive(Deserialize)]
@@ -1186,7 +1306,7 @@ mod tests {
     use crate::docs::{README, checked_in_usage, json_block};
     use crate::envelope::{self, Envelope, Outcome, Summary};
     use crate::exec::{self, Limit, Output, Script};
-    use crate::forge::{Colour, Snapshot, fatal_kind};
+    use crate::forge::{self, Colour, Snapshot, fatal_kind};
     use crate::reference;
     use crate::rule;
 
@@ -1378,7 +1498,7 @@ mod tests {
         calls: impl IntoIterator<Item = (String, Result<Output, exec::Error>)>,
     ) -> Result<(Poll, Hints), Failure> {
         let exec = Script::new(calls);
-        GitHub::new(&exec).poll(&polled(), None)
+        GitHub::new(&exec).poll(&polled(), None, None)
     }
 
     fn poll_with(
@@ -1549,7 +1669,7 @@ mod tests {
             url: format!("https://github.com/brzzdev/babysit/issues/9#issuecomment-{id}"),
         };
 
-        let (poll, _) = GitHub::new(&exec).poll(&issue(), None).unwrap();
+        let (poll, _) = GitHub::new(&exec).poll(&issue(), None, None).unwrap();
 
         assert_eq!(
             poll,
@@ -1573,6 +1693,136 @@ mod tests {
                 url: issue().url,
             },
         );
+    }
+
+    /// Comments 1000 to 1100, posted an hour apart, the last at 19:00 on 20 October.
+    fn past_a_page() -> Poll {
+        let comments = (1000..=1100).map(|id| Comment {
+            at: posted_at(id),
+            ..forge::comment(&id.to_string())
+        });
+        Poll {
+            comments: comments.collect(),
+            ..forge::poll(&[])
+        }
+    }
+
+    fn posted_at(id: u64) -> String {
+        let first = parse_rfc3339("2026-10-16T15:00:00Z").unwrap();
+        rfc3339(first + Duration::from_hours(id - 1000))
+    }
+
+    fn unedited(id: u64) -> Value {
+        json!({
+            "author": { "__typename": "User", "id": BRZZDEV_ID, "login": "brzzdev" },
+            "body": format!("comment {id}"),
+            "createdAt": posted_at(id),
+            "editor": null,
+            "fullDatabaseId": id.to_string(),
+            "lastEditedAt": null,
+            "updatedAt": posted_at(id),
+            "url": format!("https://github.com/brzzdev/babysit/issues/9#issuecomment-{id}"),
+        })
+    }
+
+    fn issue_page(
+        variables: &str,
+        connection: &str,
+        comments: &Value,
+    ) -> (String, Result<Output, exec::Error>) {
+        let node =
+            json!({ "state": "OPEN", "stateChanges": { "nodes": [] }, connection: comments });
+        let stdout = replaced(
+            include_str!("github/fixtures/issue_poll.http"),
+            [("/data/node", node)],
+        );
+        let variables = format!("-f id={ISSUE_ID}{variables}");
+        graphql(ISSUE_POLL_QUERY, &variables, &stdout)
+    }
+
+    fn edited() -> Value {
+        let mut node = unedited(1000);
+        node["body"] = "edited".into();
+        node["editor"] = node["author"].clone();
+        node["lastEditedAt"] = "2026-10-19T19:30:00Z".into();
+        node["updatedAt"] = "2026-10-19T19:30:00Z".into();
+        node
+    }
+
+    fn recent_page(
+        nodes: impl IntoIterator<Item = Value>,
+        total: usize,
+    ) -> (String, Result<Output, exec::Error>) {
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        issue_page(
+            " -F comments=false -F recent=true",
+            "recent",
+            &json!({ "nodes": nodes, "totalCount": total }),
+        )
+    }
+
+    fn walked_pages(
+        nodes: impl IntoIterator<Item = Value>,
+    ) -> Vec<(String, Result<Output, exec::Error>)> {
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        let (first, second) = nodes.split_at(COMMENTS_PER_PAGE);
+        let page = |nodes: &[Value], more: bool| {
+            let page_info = json!({ "endCursor": "WALK", "hasNextPage": more });
+            json!({ "nodes": nodes, "pageInfo": page_info })
+        };
+        vec![
+            issue_page("", "comments", &page(first, true)),
+            issue_page(" -f commentsAfter=WALK", "comments", &page(second, false)),
+        ]
+    }
+
+    fn poll_past_a_page(
+        recent: (String, Result<Output, exec::Error>),
+        walk: Vec<(String, Result<Output, exec::Error>)>,
+    ) -> Vec<Comment> {
+        let exec = Script::new([recent].into_iter().chain(walk));
+        let polled = GitHub::new(&exec).poll(&issue(), Some(&past_a_page()), None);
+        polled.unwrap().0.comments
+    }
+
+    #[test]
+    fn an_edit_to_the_oldest_comment_is_merged_from_the_recently_updated_ones() {
+        let newer = (1077..=1100).rev().map(unedited);
+        let recent = newer.chain([edited(), unedited(1076), unedited(1075)]);
+
+        let comments = poll_past_a_page(recent_page(recent, 101), Vec::new());
+
+        let bodies = |comments: &[Comment]| -> Vec<_> {
+            comments
+                .iter()
+                .map(|comment| comment.body.clone())
+                .collect()
+        };
+        let mut expected = bodies(&past_a_page().comments);
+        expected[0] = "edited".to_owned();
+        assert_eq!(bodies(&comments), expected);
+        assert_eq!(comments[0].editor, Some(brzzdev()));
+    }
+
+    #[test]
+    fn a_comment_count_the_recent_ones_do_not_explain_walks_every_comment() {
+        let comments = poll_past_a_page(
+            recent_page((1075..=1101).rev().map(unedited), 101),
+            walked_pages((1001..=1101).map(unedited)),
+        );
+
+        let ids = comments.into_iter().map(|comment| comment.id);
+        assert!(ids.eq((1001..=1101).map(|id| id.to_string())));
+    }
+
+    #[test]
+    fn a_recent_page_that_stops_within_the_overlap_walks_every_comment() {
+        let comments = poll_past_a_page(
+            recent_page((1099..=1198).rev().map(unedited), 199),
+            walked_pages([edited()].into_iter().chain((1001..=1198).map(unedited))),
+        );
+
+        assert_eq!(comments[0].body, "edited");
     }
 
     #[test]
@@ -2564,7 +2814,7 @@ mod tests {
 
     fn poll_sandbox(stdout: &str) -> Poll {
         let exec = Script::new([graphql(POLL_QUERY, &format!("-f id={SANDBOX_ID}"), stdout)]);
-        GitHub::new(&exec).poll(&sandbox(), None).unwrap().0
+        GitHub::new(&exec).poll(&sandbox(), None, None).unwrap().0
     }
 
     /// The live pull request's baseline, then each later poll's events and the snapshot it leaves.
@@ -2625,7 +2875,7 @@ mod tests {
             &format!("-f id={ISSUE_ID}"),
             include_str!("github/fixtures/issue_poll.http"),
         )]);
-        let (issue_poll, _) = GitHub::new(&issue_exec).poll(&issue(), None).unwrap();
+        let (issue_poll, _) = GitHub::new(&issue_exec).poll(&issue(), None, None).unwrap();
         let ci_running = poll_sandbox(include_str!("github/fixtures/poll_red_pending.http"));
         let ci_settled = poll_sandbox(include_str!("github/fixtures/poll_green.http"));
         let not_found = resolve_with(Ok(gh(

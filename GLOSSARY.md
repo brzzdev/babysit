@@ -16,8 +16,8 @@ A service babysit watches **targets** on, such as GitHub, GitLab, or Slack.
 _Avoid_: Host, provider, platform
 
 **Poll**:
-One complete fetch of a **target** from its **forge**; a fetch that comes back partial is a failed poll, not
-a **snapshot**.
+One reading of a **target**'s complete state from its **forge**, however much of it was fetched; a partial
+one is a failed poll, not a **snapshot**.
 _Avoid_: Refresh, check, sync
 
 **Snapshot**:
