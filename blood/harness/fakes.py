@@ -1,5 +1,6 @@
 """Runs a babysit binary against fake `gh`, `glab`, and `curl` programs that replay recorded replies."""
 
+import json
 import re
 import shutil
 import subprocess
@@ -80,10 +81,21 @@ def fixture(name: str, delay: int = 0) -> Reply:
     return Reply(out, code=1, delay=delay, err=f"{CLIS[forge]}: recorded failure (HTTP {status})\n")
 
 
+def opened(reply: Reply) -> tuple[bytes, dict]:
+    """The reply's status line and headers, and its document."""
+    head, body = reply.out.split(b"\r\n\r\n" if b"\r\n\r\n" in reply.out else b"\n\n", 1)
+    return head, json.loads(body)
+
+
+def sealed(head: bytes, document: object, code: int = 0, err: str = "") -> Reply:
+    """The reply with `document` under `head`."""
+    body = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
+    return Reply(head + b"\r\n\r\n" + body, code, err=err)
+
+
 def target_url(name: str) -> str:
     """The URL the recorded resolve reply `name` gives its target."""
     body = fixture(name).out.decode()
     found = re.search(r'"(?:html_url|web_url)":\s*"([^"]+/(?:pull|issues|merge_requests|work_items|pipelines)/\d+)"', body)
     assert found, f"{name} names no target"
     return found[1]
-

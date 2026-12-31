@@ -1,9 +1,8 @@
 namespace babysit
 
-const COLOUR_WORDS: [str; 3] = ["amber", "green", "red"]
-const COLOURS: [Colour; 3] = [.Amber, .Green, .Red]
-const REVIEW_STATE_WORDS: [str; 3] = ["approved", "changes_requested", "commented"]
-const REVIEW_STATES: [ReviewState; 3] = [.Approved, .ChangesRequested, .Commented]
+const COLOURS: [(str, Colour); 3] = [("amber", .Amber), ("green", .Green), ("red", .Red)]
+const REVIEW_STATES: [(str, ReviewState); 3] =
+    [("approved", .Approved), ("changes_requested", .ChangesRequested), ("commented", .Commented)]
 
 priv struct Kind {
     name: str
@@ -190,8 +189,8 @@ priv fn parse_rule_term(word: str) -> RuleTerm fails { Invalid } {
             }
             .BodyPrefixes(values)
         },
-        .Colour => .Colours(parse_known(values, COLOUR_WORDS, COLOURS, "colour")?),
-        .State => .States(parse_known(values, REVIEW_STATE_WORDS, REVIEW_STATES, "state")?),
+        .Colour => .Colours(parse_known(values, COLOURS, "colour")?),
+        .State => .States(parse_known(values, REVIEW_STATES, "state")?),
     }
 }
 
@@ -263,19 +262,23 @@ priv fn parse_selector(value: str) -> Selector fails { Invalid } {
     }
 }
 
-/// What each of `values` means, `meanings` pairing with the `words` a caller may write.
-pub fn parse_known<T: std.Copy>(values: Vec<str>, words: [str], meanings: [T], field: str) -> Vec<T> fails { Invalid } {
+/// What each of `values` means, among the `known` words.
+pub fn parse_known<T: std.Copy>(values: Vec<str>, known: [(str, T)], field: str) -> Vec<T> fails { Invalid } {
     let meant: Vec<T> = []
     for value in values {
         let found = false
-        for i in 0..words.len() {
-            if words[i] == value {
-                meant.push(meanings[i])
+        for (word, meaning) in known {
+            if word == value {
+                meant.push(meaning)
                 found = true
             }
         }
         if !found {
-            fail Invalid { reason: "`$value` is not a valid `$field`: use ${std.text.join(words.to_vec(), ", ")}" }
+            let words: Vec<str> = []
+            for (word, _) in known {
+                words.push(word.clone())
+            }
+            fail Invalid { reason: "`$value` is not a valid `$field`: use ${std.text.join(words, ", ")}" }
         }
     }
     meant

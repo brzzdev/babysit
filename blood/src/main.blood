@@ -2,15 +2,17 @@ namespace babysit
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let given: Vec<str> = []
-    while std.sys.Env.arg(given.len()) is .Some(word) {
-        given.push(word)
+    while std.sys.Env.arg_bytes(given.len()) is .Some(word) {
+        given.push(std.text.from_utf8_slice(word) catch {
+            _ => return report_usage(with_usage("invalid UTF-8 was detected in one or more arguments", RUN_USAGE)),
+        })
     }
     let command = Command.parse(given) catch {
         error => return report_usage(error),
     }
     match command {
         .Forget { snapshot } => forget(snapshot) catch {
-            UsageError { message } => report_usage(with_usage(message, true)),
+            UsageError { message } => report_usage(with_usage(message, FORGET_USAGE)),
         },
         .Show(text) => {
             // Piping help into a pager that quits early is no failure.
@@ -18,7 +20,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             0
         },
         .Watch(args) => run(args) catch {
-            UsageError { message } => report_usage(with_usage(message, false)),
+            UsageError { message } => report_usage(with_usage(message, RUN_USAGE)),
         },
     }
 }

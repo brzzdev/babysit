@@ -6,7 +6,6 @@ moment falls on all of them. CPU time and memory come from the kernel's accounti
 """
 
 import argparse
-import json
 import os
 import statistics
 import sys
@@ -15,7 +14,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from fakes import CLIS, Fakes, Reply, fixture, target_url
+from fakes import CLIS, Fakes, Reply, fixture, opened, sealed, target_url
 
 BYTES_PER_KB = 1_000
 BYTES_PER_MB = 1_000_000
@@ -53,9 +52,7 @@ class Run:
 
 def large_pull_request() -> list[Reply]:
     """The recorded poll with its comments grown to `PAGES` full pages, and its other connections done."""
-    recorded = fixture("github/poll")
-    head, body = recorded.out.split(b"\r\n\r\n" if b"\r\n\r\n" in recorded.out else b"\n\n", 1)
-    template = json.loads(body)
+    head, template = opened(fixture("github/poll"))
     comment = template["data"]["node"]["comments"]["nodes"][0]
     pages = []
     for page in range(PAGES):
@@ -67,8 +64,7 @@ def large_pull_request() -> list[Reply]:
             ],
             "pageInfo": {"endCursor": f"page-{page}", "hasNextPage": page < PAGES - 1},
         }
-        body = json.dumps(template, ensure_ascii=False, separators=(",", ":")).encode()
-        pages.append(Reply(head + b"\r\n\r\n" + body))
+        pages.append(sealed(head, template))
         for skipped in ("baseRef", "dismissals", "reviews", "reviewThreads"):
             template["data"]["node"].pop(skipped, None)
     return pages

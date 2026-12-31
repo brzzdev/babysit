@@ -68,21 +68,13 @@ pub fn Envelope.failed(move error: RunError) -> Envelope {
 
 /// The envelope a failed call ends a run with, `target` being the name its error reports.
 pub fn Envelope.from_failure(failure: Failure, target: str) -> Envelope {
-    let error = RunError { kind: .PollFailed, forge: .None, target: .Some(target.clone()), message: "rate limited" }
-    match failure {
-        .Fatal { forge, kind, message } => {
-            error.forge = .Some(forge)
-            error.kind = kind
-            error.message = message.clone()
-        },
-        .RateLimited { forge, .. } => { error.forge = .Some(forge) },
+    let (forge, kind, message) = match failure {
+        .Fatal { forge, kind, message } => (forge, kind, message.clone()),
+        .RateLimited { forge, .. } => (forge, ErrorKind.PollFailed, "rate limited"),
         .TimedOut => return Envelope { outcome: .TimedOut },
-        .Transient { forge, message, .. } => {
-            error.forge = .Some(forge)
-            error.message = message.clone()
-        },
+        .Transient { forge, message, .. } => (forge, ErrorKind.PollFailed, message.clone()),
     }
-    Envelope.failed(move error)
+    Envelope.failed(RunError { kind, forge: .Some(forge), target: .Some(target.clone()), message })
 }
 
 pub fn Envelope.exit_code(e: Envelope) -> u8 {

@@ -16,12 +16,12 @@ bench-builds:
 build:
   cargo build --release --locked
   mkdir -p {{out}}
-  blood build --release --opt z --lto full -o {{out}}/size
+  blood build --release --opt z --lto full -o {{out}}/size >&2
 
 # Build both versions for size and for speed.
 build-all: build
   CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_TARGET_DIR={{rust_speed}} cargo build --release --locked
-  blood build --release --opt 3 --lto full -o {{out}}/speed
+  blood build --release --opt 3 --lto full -o {{out}}/speed >&2
 
 # Compare what both versions print, save, and call, or only the groups named.
 compare *groups: build

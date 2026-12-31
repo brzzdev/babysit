@@ -1,14 +1,14 @@
 # Results
 
-**The two are close at run time.** Built for size, as babysit ships, the port starts as fast and uses
-less CPU time: 6% less on an ordinary poll, and 18% less on a very large one, where it also peaks 15%
-higher in memory. It finishes a poll much sooner, but about nine-tenths of that comes from
-[one constant in the Rust version](#why-the-wall-clock-differs), not from the language. The clearest
-gain is build time: a cold release build takes 6.5 s against 15.2 s, and a cold typecheck 0.6 s against
-3.7 s.
+**The two are close at run time.** Built for size, as babysit ships, both start in the same time and use
+the same CPU time on an ordinary poll, within noise. On a very large one, the port uses about a fifth
+less CPU time and peaks about a tenth higher in memory. It finishes a poll much sooner, but about
+nine-tenths of that comes from [one constant in the Rust version](#why-the-wall-clock-differs), not from
+the language. The clearest gain is build time: a cold release build takes 6.5 s against 15.2 s, and a
+cold typecheck 0.6 s against 3.7 s.
 
-None of this would be felt in use. babysit waits 30 seconds between polls by default, and a real `gh` call
-takes far longer than any figure here.
+None of this would be felt in use. babysit waits 30 seconds between polls by default, and one real
+`gh api graphql` call took about 430 ms here, the median of 7, which is more than any poll below.
 
 ## How it was measured
 
@@ -26,16 +26,14 @@ about 20, so the fastest run is given beside the median, and differences of a fe
 
 `just bench` reproduces the sizes and run times, and `just bench-builds` the build times.
 
-ok: built babysit.main -> /Users/lckn/.t3/worktrees/babysit/t3-42fc7dae-94d0f6a17f8ff9a7/blood/../target/blood/size
-ok: built babysit.main -> /Users/lckn/.t3/worktrees/babysit/t3-42fc7dae-94d0f6a17f8ff9a7/blood/../target/blood/speed
 ### Binary size
 
 | Build | Size |
 | --- | ---: |
 | Rust, size | 922 KB |
 | Rust, speed | 1,414 KB |
-| Blood, size | 821 KB |
-| Blood, speed | 1,726 KB |
+| Blood, size | 854 KB |
+| Blood, speed | 1,775 KB |
 
 ### Start and print the version
 
@@ -43,10 +41,10 @@ ok: built babysit.main -> /Users/lckn/.t3/worktrees/babysit/t3-42fc7dae-94d0f6a1
 
 | Build | CPU, median | CPU, fastest | Wall clock, median | Wall clock, fastest | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust, size | 1.4 ms | 1.0 ms | 1.8 ms | 1.4 ms | 2.1 MB |
-| Rust, speed | 1.3 ms | 1.1 ms | 1.8 ms | 1.5 ms | 2.1 MB |
-| Blood, size | 1.3 ms | 1.1 ms | 1.8 ms | 1.5 ms | 1.9 MB |
-| Blood, speed | 1.3 ms | 1.1 ms | 1.8 ms | 1.5 ms | 2.0 MB |
+| Rust, size | 1.0 ms | 0.9 ms | 1.4 ms | 1.2 ms | 2.1 MB |
+| Rust, speed | 1.0 ms | 0.9 ms | 1.4 ms | 1.2 ms | 2.1 MB |
+| Blood, size | 1.0 ms | 0.9 ms | 1.4 ms | 1.2 ms | 2.0 MB |
+| Blood, speed | 1.0 ms | 0.9 ms | 1.4 ms | 1.2 ms | 2.0 MB |
 
 ### Poll one pull request
 
@@ -54,11 +52,11 @@ ok: built babysit.main -> /Users/lckn/.t3/worktrees/babysit/t3-42fc7dae-94d0f6a1
 
 | Build | CPU, median | CPU, fastest | Wall clock, median | Wall clock, fastest | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust, size | 5.4 ms | 4.7 ms | 33.1 ms | 28.2 ms | 2.6 MB |
-| Rust, speed | 5.6 ms | 5.0 ms | 33.5 ms | 28.7 ms | 3.0 MB |
-| Blood, size | 5.1 ms | 4.2 ms | 11.0 ms | 8.8 ms | 2.5 MB |
-| Blood, speed | 5.0 ms | 4.3 ms | 10.9 ms | 9.6 ms | 3.3 MB |
-| The CLI calls alone | 2.5 ms | 2.0 ms | 3.6 ms | 2.8 ms | 1.6 MB |
+| Rust, size | 4.3 ms | 3.7 ms | 31.8 ms | 27.5 ms | 2.6 MB |
+| Rust, speed | 4.5 ms | 3.9 ms | 31.8 ms | 27.2 ms | 2.9 MB |
+| Blood, size | 4.2 ms | 3.6 ms | 9.6 ms | 8.4 ms | 2.6 MB |
+| Blood, speed | 4.0 ms | 3.4 ms | 8.9 ms | 7.7 ms | 3.3 MB |
+| The CLI calls alone | 1.9 ms | 1.5 ms | 2.8 ms | 2.3 ms | 1.6 MB |
 
 ### Poll one with 2,000 comments
 
@@ -66,11 +64,11 @@ ok: built babysit.main -> /Users/lckn/.t3/worktrees/babysit/t3-42fc7dae-94d0f6a1
 
 | Build | CPU, median | CPU, fastest | Wall clock, median | Wall clock, fastest | Peak memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust, size | 72.4 ms | 65.9 ms | 299.4 ms | 293.5 ms | 25.0 MB |
-| Rust, speed | 60.4 ms | 52.8 ms | 290.3 ms | 273.8 ms | 25.6 MB |
-| Blood, size | 59.5 ms | 50.3 ms | 74.4 ms | 62.7 ms | 28.7 MB |
-| Blood, speed | 54.8 ms | 44.9 ms | 68.2 ms | 58.3 ms | 29.4 MB |
-| The CLI calls alone | 27.9 ms | 21.5 ms | 41.0 ms | 30.7 ms | 1.6 MB |
+| Rust, size | 56.1 ms | 51.3 ms | 294.3 ms | 283.9 ms | 26.0 MB |
+| Rust, speed | 43.8 ms | 41.2 ms | 281.4 ms | 273.6 ms | 26.4 MB |
+| Blood, size | 44.5 ms | 40.3 ms | 55.5 ms | 49.8 ms | 28.2 MB |
+| Blood, speed | 38.9 ms | 35.2 ms | 49.8 ms | 46.2 ms | 28.9 MB |
+| The CLI calls alone | 17.6 ms | 15.0 ms | 25.8 ms | 22.2 ms | 1.6 MB |
 
 ### Build time
 
@@ -88,16 +86,17 @@ beforehand; the port has only Blood's standard library. The edit changes one mes
 ## Why the wall clock differs
 
 Rust's `exec.rs` checks every 10 ms whether a CLI call has finished, which adds about 11 ms to each call.
-The port waits for the exit itself. Setting that `WAIT_STEP` to 1 ms in a copy of the Rust version, built
-for size, closes most of the gap:
+The port waits for the exit itself. To see what that costs, `WAIT_STEP` was set to 1 ms by hand in a copy
+of the Rust version, built for size. It closes most of the gap:
 
 | Build | Poll one pull request | Poll one with 2,000 comments |
 | --- | ---: | ---: |
-| Rust | 31.3 ms | 294.2 ms |
-| Rust, checking every 1 ms | 11.8 ms | 90.5 ms |
-| Blood | 9.9 ms | 60.7 ms |
+| Rust | 32.3 ms | 297.5 ms |
+| Rust, checking every 1 ms | 12.4 ms | 89.6 ms |
+| Blood | 9.9 ms | 69.7 ms |
 
-These are median wall clock times from a separate run, so they differ a little from the tables above.
+These are median wall clock times from a separate run of `harness/bench.py`, so they differ a little from
+the tables above.
 
 ## Size of the source
 

@@ -85,7 +85,7 @@ priv fn run_locked(args: Args, move schedule: Schedule, now: Time) -> u8 needs {
     let saving = false
     for tracked in move watch.tracked {
         let Tracked { evaluated, polled, target, .. } = tracked
-        if polled is .None || woke && !evaluated {
+        if woke && !evaluated {
             continue
         }
         if move polled is .Some(snapshot) {
@@ -326,7 +326,7 @@ priv fn observed(move event: Event, target: str, observed_at: str, brief: bool) 
     let truncated = false
     if brief && event.detail.body() is .Some(body) {
         let (short, cut_short) = shortened(body)
-        event.detail = event.detail.clone().with_body(move short)
+        event.detail = event.detail.with_body(move short)
         truncated = cut_short
     }
     SeenEvent { seen: event, target: target.clone(), observed_at: observed_at.clone(), truncated }

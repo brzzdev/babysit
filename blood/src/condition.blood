@@ -1,11 +1,8 @@
 namespace babysit
 
-const ABSENT_CI_WORDS: [str; 2] = ["false", "true"]
-const ABSENT_CI: [bool; 2] = [false, true]
-const MERGE_WORDS: [str; 3] = ["behind", "clean", "conflicted"]
-const MERGES: [Merge; 3] = [.Behind, .Clean, .Conflicted]
-const TARGET_STATE_WORDS: [str; 3] = ["closed", "merged", "open"]
-const TARGET_STATES: [TargetState; 3] = [.Closed, .Merged, .Open]
+const ABSENT_CI: [(str, bool); 2] = [("false", false), ("true", true)]
+const MERGES: [(str, Merge); 3] = [("behind", .Behind), ("clean", .Clean), ("conflicted", .Conflicted)]
+const TARGET_STATES: [(str, TargetState); 3] = [("closed", .Closed), ("merged", .Merged), ("open", .Open)]
 
 /// A caller's test on a target's current summary: terms that must all hold.
 pub struct Condition {
@@ -47,10 +44,10 @@ priv fn parse_condition_term(word: str, name: str, given: str) -> ConditionTerm 
     }
     let values = parse_values(word, given)?
     match name {
-        "absent_ci" => .AbsentCi(parse_known(values, ABSENT_CI_WORDS, ABSENT_CI, name)?),
-        "colour" => .Colour(parse_known(values, COLOUR_WORDS, COLOURS, name)?),
-        "merge" => .Merge(parse_known(values, MERGE_WORDS, MERGES, name)?),
-        "state" => .State(parse_known(values, TARGET_STATE_WORDS, TARGET_STATES, name)?),
+        "absent_ci" => .AbsentCi(parse_known(values, ABSENT_CI, name)?),
+        "colour" => .Colour(parse_known(values, COLOURS, name)?),
+        "merge" => .Merge(parse_known(values, MERGES, name)?),
+        "state" => .State(parse_known(values, TARGET_STATES, name)?),
         "unresolved_threads" => {
             let counts: Vec<u64> = []
             for value in values {

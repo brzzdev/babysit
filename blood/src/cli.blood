@@ -4,6 +4,9 @@ const EXIT_USAGE: u8 = 2
 /// The least Jaro similarity at which a flag is suggested for an unknown one.
 const SIMILAR_ABOVE: f64 = 0.7
 const FORGET_USAGE: str = "babysit forget --snapshot <PATH>"
+/// How usage names every argument at once, after an error in one of them.
+const FORGET_ARGUMENTS: str = "<--snapshot <PATH>>"
+const RUN_ARGUMENTS: str = "<--on <RULE>|--ignore <RULE>|--until <CONDITION>|TARGET|--snapshot <PATH>|--out <FILE>|--interval <DURATION>|--timeout <DURATION>|--brief>"
 const RUN_USAGE: str = "babysit [OPTIONS] --snapshot <PATH> <TARGET>...\n       babysit <COMMAND>"
 const VERSION_LINE: str = "babysit 0.7.0\n"
 
@@ -86,6 +89,8 @@ priv struct Reader {
     forgetting: bool
     /// What was given last, its values unread until something else follows.
     pending: PendingArg = .Nothing
+    /// Whether any target was read.
+    targeted: bool = false
     /// The flags given, in order.
     used: Vec<Flag> = []
 }
@@ -103,9 +108,8 @@ pub fn report_usage(error: UsageError) -> u8 needs { std.sys.Stdio } {
     EXIT_USAGE
 }
 
-/// The usage error `message`, ending with the usage of the command `forgetting` picks.
-pub fn with_usage(message: str, forgetting: bool) -> UsageError {
-    UsageError { message: "$message\n\nUsage: ${if forgetting { FORGET_USAGE } else { RUN_USAGE }}" }
+pub fn with_usage(message: str, usage: str) -> UsageError {
+    UsageError { message: "$message\n\nUsage: $usage" }
 }
 
 pub fn Command.parse(given: Vec<str>) -> Command fails { UsageError } {
@@ -147,10 +151,10 @@ priv fn Reader.take_word(mut r: Reader, word: str, awaited: bool) fails { UsageE
         r.pending = .Targets(more)
         return
     }
-    r.flush()?
     if r.forgetting {
-        fail with_usage("unexpected argument '$word' found", true)
+        fail with_usage("unexpected argument '$word' found", FORGET_USAGE)
     }
+    r.flush()?
     r.pending = .Targets([word.clone()])
 }
 
@@ -162,7 +166,7 @@ priv fn Reader.short_text(mut r: Reader, word: str) -> str fails { UsageError } 
         r.flush()?
         return r.text_of(if short == "h" { .Help } else { .Version })
     }
-    fail r.unexpected("-$short", .None)
+    fail with_usage(r.unexpected("-$short"), r.usage())
 }
 
 /// Reads `--<word>`, returning the text it asks for.
@@ -174,13 +178,14 @@ priv fn Reader.take_long(mut r: Reader, word: str) -> Option<str> fails { UsageE
         value = .Some(parts.1.clone())
     }
     let .Some(flag) = r.flag_named(name) else {
-        fail r.unexpected("--$name", r.similar_flag(name))
+        fail r.unknown(name)
+    }
+    if flag.value_name().is_empty() && value is .Some(value) {
+        let message = "unexpected value '$value' for '--$name' found; no more were expected"
+        fail with_usage(message, r.usage_of_misused(flag))
     }
     r.flush()?
     if flag.value_name().is_empty() {
-        if value is .Some(value) {
-            fail r.misused("unexpected value '$value' for '--$name' found; no more were expected", flag)
-        }
         if flag != .Brief {
             return .Some(r.text_of(flag))
         }
@@ -219,7 +224,8 @@ priv fn Reader.record(mut r: Reader, flag: Flag) fails { UsageError } {
     if !r.used.contains(flag) {
         r.used.push(flag)
     } else if !repeatable {
-        fail with_usage("the argument '${flag.shown()}' cannot be used multiple times", r.forgetting)
+        r.used.retain { used => used != flag }
+        fail with_usage("the argument '${flag.shown()}' cannot be used multiple times", r.usage())
     }
 }
 
@@ -230,6 +236,7 @@ priv fn Reader.flush(mut r: Reader) fails { UsageError } {
     match pending {
         .Nothing => {},
         .Targets(targets) => {
+            r.targeted = true
             for given in targets {
                 r.args.targets.push(Name.parse(given) catch {
                     Invalid { reason } => fail invalid(given, "<TARGET>...", reason),
@@ -277,7 +284,7 @@ priv fn Reader.check_required(r: Reader) fails { UsageError } {
         missing.push("\n  <TARGET>...")
     }
     if !missing.is_empty() {
-        fail r.misused("the following required arguments were not provided:$missing", .Snapshot)
+        fail with_usage("the following required arguments were not provided:$missing", r.usage_with(.Snapshot))
     }
 }
 
@@ -289,23 +296,39 @@ priv fn invalid(value: str, argument: str, reason: str) -> UsageError {
     UsageError { message: "invalid value '$value' for '$argument': $reason" }
 }
 
-priv fn Reader.unexpected(r: Reader, given: str, similar: Option<Flag>) -> UsageError {
-    let message = "unexpected argument '$given' found"
-    if similar is .Some(flag) {
-        return r.misused("$message\n\n  tip: a similar argument exists: '--${flag.long()}'", flag)
+/// The error for `--<name>`, which isn't a flag, once what came before it is read as far as it goes.
+priv fn Reader.unknown(mut r: Reader, name: str) -> UsageError {
+    let _ = try r.flush()
+    if r.similar_flag(name) is .Some(flag) {
+        let tip = "tip: a similar argument exists: '--${flag.long()}'"
+        return with_usage("unexpected argument '--$name' found\n\n  $tip", r.usage_with(flag))
     }
-    if !r.forgetting {
-        message.push("\n\n  tip: to pass '$given' as a value, use '-- $given'")
-    }
-    with_usage(message, r.forgetting)
+    let is_bare = r.used.is_empty() && !r.targeted
+    with_usage(r.unexpected("--$name"), if is_bare { r.usage() } else { r.usage_with(.Snapshot) })
 }
 
-/// The usage error `message`, ending with a usage line of the flags given and `flag`.
-priv fn Reader.misused(r: Reader, message: str, flag: Flag) -> UsageError {
-    let given = r.used.clone()
-    if r.pending is .Value(last, _) {
-        given.push(last)
+priv fn Reader.unexpected(r: Reader, given: str) -> str {
+    let tip = if r.forgetting { "" } else { "\n\n  tip: to pass '$given' as a value, use '-- $given'" }
+    "unexpected argument '$given' found$tip"
+}
+
+priv fn Reader.usage(r: Reader) -> str {
+    if r.forgetting { FORGET_USAGE.clone() } else { RUN_USAGE.clone() }
+}
+
+/// The usage after a value for `flag`, which takes none.
+priv fn Reader.usage_of_misused(r: Reader, flag: Flag) -> str {
+    if r.used.is_empty() && !r.targeted {
+        return r.usage_with(flag)
     }
+    let command = if r.forgetting { "babysit forget" } else { "babysit" }
+    let shown = if flag == .Brief { "" } else { "${flag.shown()} " }
+    "$command $shown${if r.forgetting { FORGET_ARGUMENTS } else { RUN_ARGUMENTS }}"
+}
+
+/// A usage line of the required arguments, the flags given, and `flag`.
+priv fn Reader.usage_with(r: Reader, flag: Flag) -> str {
+    let given = r.used.clone()
     given.push(flag)
     let usage = if r.forgetting { FORGET_USAGE.clone() } else { "babysit ${Flag.Snapshot.shown()}" }
     let shown: Vec<Flag> = [.Snapshot]
@@ -315,10 +338,7 @@ priv fn Reader.misused(r: Reader, message: str, flag: Flag) -> UsageError {
             usage.push(" ${used.shown()}")
         }
     }
-    if !r.forgetting {
-        usage.push(" <TARGET>...")
-    }
-    UsageError { message: "$message\n\nUsage: $usage" }
+    if r.forgetting { usage } else { "$usage <TARGET>..." }
 }
 
 /// The known flag nearest `name`, a later one winning a tie.

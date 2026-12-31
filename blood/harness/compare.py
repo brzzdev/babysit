@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from fakes import FIXTURES, Fakes, Reply, fixture, target_url
+from fakes import FIXTURES, Fakes, Reply, fixture, opened, sealed, target_url
 
 SNAPSHOT = "seen.json"
 RUN = ["--snapshot", SNAPSHOT, "--timeout", "0"]
@@ -55,10 +55,12 @@ class Scenario:
     name: str
     steps: list[Step]
     files: dict[str, str] = field(default_factory=dict)
+    directories: tuple[str, ...] = ()
+    git_config: dict[str, str] = field(default_factory=dict)
     links: dict[str, str] = field(default_factory=dict)
     locked: bool = False
+    modes: dict[str, int] = field(default_factory=dict)
     remotes: dict[str, str] | None = None
-    git_config: dict[str, str] = field(default_factory=dict)
 
 
 def one(name: str, args: list[str], replies: list[Reply] | None = None, **rest) -> Scenario:
@@ -92,6 +94,12 @@ def argument_scenarios() -> Iterator[Scenario]:
         ["--interval", "18446744073709551615s", "--snapshot", "x", url],
         ["--timeout", "9223372036854775807s", "--snapshot", "x", url],
         ["--timeout", "0", "--snapshot", "x"],
+        ["foo", "--zzz"], [url, "--zzz"], ["--on", "--unti"], ["--on", "zz", "--zzz"], ["--on", "ci.*", "--unti"],
+        ["--interval", "1s", "--interval", "2s", "--zzz"], ["--interval", "0", "--unti"], ["--out", "", "--zzz"],
+        ["--snapshot", "x", "--zzz", url], ["forget", "--snapshot", "x", "--zzz"], ["foo", "--brief=1"],
+        ["foo", "--snapshot", "x", "--brief=1"], [url, "--snapshot", "x", "--brief=1"], ["--timeout", "--brief=1"],
+        ["--brief", "--brief=1"], ["--brief", "--help=1"], ["--snapshot", "x", "--version=1"], ["forget", "--help=1"],
+        ["forget", "--snapshot", "x", "--help=1"], ["forget", "--snapshot", "--", "x"], ["forget", "--snapshot", "x", "--snapshot", "y", "--help=1"],
         *([f"--{typo}", "x"] for typo in ("brie", "hel", "in", "interva", "n", "o", "snap", "timeou", "unti", "ver", "zzz")),
         *(["--timeout", given, "--snapshot", "x"] for given in ("", "s", "1", "+1s", "1.5m", "1d", "1 s", "5é", "307445734561825861m")),
     ]  # fmt: skip
@@ -174,8 +182,9 @@ class Baselines:
         if (kind, name) not in self.saved:
             url, resolve, polls = forge_states()[kind]
             work = self.fakes.root / "seed"
-            run = run_step(self.reference, self.fakes, Step([*RUN, url], resolve + polls[name]), work)
-            self.saved[kind, name] = run.files.get(SNAPSHOT, "")
+            run_step(self.reference, self.fakes, Step([*RUN, url], resolve + polls[name]), work)
+            saved = work / SNAPSHOT
+            self.saved[kind, name] = saved.read_text() if saved.exists() else ""
             shutil.rmtree(work)
         text = self.saved[kind, name]
         return {SNAPSHOT: text} if text else {}
@@ -272,9 +281,9 @@ def mutations(document: object) -> Iterator[tuple[str, object]]:
 
 
 def mutated(reply: Reply) -> Iterator[tuple[str, Reply]]:
-    head, body = reply.out.split(b"\r\n\r\n" if b"\r\n\r\n" in reply.out else b"\n\n", 1)
-    for change, document in mutations(json.loads(body)):
-        yield change, Reply(head + b"\r\n\r\n" + json.dumps(document, ensure_ascii=False).encode(), reply.code, 0, reply.err)
+    head, document = opened(reply)
+    for change, document in mutations(document):
+        yield change, sealed(head, document, reply.code, reply.err)
 
 
 def mutation_scenarios(baselines: Baselines) -> Iterator[Scenario]:
@@ -317,6 +326,18 @@ def snapshot_scenarios(baselines: Baselines) -> Iterator[Scenario]:
                 continue
             text = json.dumps(document, ensure_ascii=False)
             yield one(f"{kind} snapshot with {change}", [*RUN, url], resolve + polls[after], files={SNAPSHOT: text})
+    url, resolve, polls = states["github change"]
+    fresh = json.loads(baselines.files("github change", "github/poll_fresh_head")[SNAPSHOT])
+    for absence in (*({"since": since} for since in (0, 1.0, -1, "yesterday")), {"since": 1, "x": 1}, {}, "reported", {"reported": None}, "nope", True, 5, []):
+        for entry in fresh["targets"].values():
+            entry["snapshot"].setdefault("reported", {})["absence"] = absence
+        args = [*RUN, "--until", "absent_ci=true", url]
+        yield one(f"snapshot with absence {absence!r}", args, resolve + polls["github/poll_fresh_head"], files={SNAPSHOT: json.dumps(fresh)})
+    unpaired = baselines.files("github change", "github/poll")[SNAPSHOT].replace('"forge_id": "', '"forge_id": "\\ud800')
+    yield one("snapshot with an unpaired surrogate", [*RUN, url], resolve + polls["github/poll"], files={SNAPSHOT: unpaired})
+    for value in (r'"\ud800"', r'{"\udc00": 1}', '[1e500]', "1e300", "[[-0.0]]"):
+        text = f'{{"version":1,"targets":{{"a":{value}}}}}'
+        yield Scenario(f"forgetting a target of {value}", [Step(["forget", "--snapshot", SNAPSHOT])], {SNAPSHOT: text, f"{SNAPSHOT}.tmp": ""})
     for text in ("", "{", "[]", "null", "{}", '{"version":1}', '{"version":2,"targets":{}}', '{"version":1,"targets":[]}', '{"version":1,"targets":{}}x', '{"version":1,"targets":{}}'):
         yield Scenario(f"snapshot {text!r}", [Step(["forget", "--snapshot", SNAPSHOT])], {SNAPSHOT: text})
         yield one(f"snapshot {text!r} read", [*RUN, GITHUB_PR], [fixture("github/resolve"), fixture("github/poll")], files={SNAPSHOT: text})
@@ -340,6 +361,10 @@ def file_scenarios() -> Iterator[Scenario]:
     yield one("a planted temp link", [*RUN, GITHUB_PR], replies, files={"victim": "safe"}, links={f"{SNAPSHOT}.tmp": "victim"})
     yield one("a snapshot in a missing directory", ["--snapshot", "no/such/seen.json", "--timeout", "0", GITHUB_PR], replies)
     yield one("a directory for a snapshot", ["--snapshot", ".", "--timeout", "0", GITHUB_PR], replies)
+    yield one("a directory for the temp file", [*RUN, GITHUB_PR], replies, directories=(f"{SNAPSHOT}.tmp",))
+    yield one("a directory for --out's temp file", [*RUN, *out], replies, directories=("out.json.tmp",))
+    yield one("forgetting a directory's temp file", ["forget", "--snapshot", SNAPSHOT], files={f"{SNAPSHOT}.lock": ""}, directories=(f"{SNAPSHOT}.tmp",))
+    yield one("a write-only lock", [*RUN, GITHUB_PR], replies, files={f"{SNAPSHOT}.lock": ""}, modes={f"{SNAPSHOT}.lock": 0o200})
     yield Scenario("an unread envelope", [Step([*RUN, GITHUB_PR], replies, unread=True)])
     yield Scenario("unread help", [Step(["--help"], unread=True)])
     yield one("a held lock", [*RUN, GITHUB_PR], replies, locked=True)
@@ -348,6 +373,16 @@ def file_scenarios() -> Iterator[Scenario]:
     yield one("forgetting nothing", ["forget", "--snapshot", SNAPSHOT])
     yield one("forgetting a directory", ["forget", "--snapshot", "."])
     yield Scenario("forgetting a snapshot", [Step([*RUN, GITHUB_PR], replies), Step(["forget", "--snapshot", SNAPSHOT]), Step([*RUN, GITHUB_PR], red)])
+
+
+def pipeline_page(status: str, more: bool) -> Reply:
+    """The recorded pipeline as `status`, with its first job, which decides it, as `status` too."""
+    head, document = opened(fixture("gitlab/pipeline_failed"))
+    pipeline = document["data"]["project"]["pipeline"]
+    pipeline |= {"finishedAt": pipeline["finishedAt"] if status == "SUCCESS" else None, "status": status}
+    pipeline["jobs"]["nodes"][0] |= {"allowFailure": False, "status": status}
+    pipeline["jobs"]["pageInfo"]["hasNextPage"] = more
+    return sealed(head, document)
 
 
 def target_scenarios() -> Iterator[Scenario]:
@@ -365,6 +400,10 @@ def target_scenarios() -> Iterator[Scenario]:
         for url in (GITLAB_MR, GITLAB_ISSUE, GITLAB_PIPELINE):
             yield one(f"{url} answered by {name}", [*RUN, url], [fixture(name), gitlab_poll])
     yield one("a redirect to another host", [*RUN, "https://ghe.example.com/o/r/pull/1"], [resolve, poll])
+    pipeline = fixture("gitlab/resolve_pipeline")
+    running, finished = [pipeline_page("RUNNING", True), pipeline_page("RUNNING", False)], pipeline_page("SUCCESS", False)
+    steps = [Step([*RUN, GITLAB_PIPELINE], [pipeline, *running]), Step([*RUN, GITLAB_PIPELINE], [pipeline, running[0], finished])]
+    yield Scenario("a pipeline finishing between pages", steps)
     renamed = Reply(resolve.out.replace(b"brzzdev/babysit", b"brzzdev/renamed"))
     yield Scenario("a renamed repository", [Step([*RUN, GITHUB_PR], [resolve, poll]), Step([*RUN, GITHUB_PR], [renamed, poll])])
     recreated = Reply(resolve.out.replace(b"PR_kwDOVQ0d8c8AAAABJm7W-Q", b"PR_other"))
@@ -467,21 +506,24 @@ ROUND_SECONDS = 10
 HUNG = -1
 
 
-def normalised(text: str, started: float) -> str:
-    """The text with times near now as offsets, and without the reason a JSON decoder gives."""
+def normalised(text: str, started: float, held: set[str]) -> str:
+    """The text with times near now as offsets, except a `since` that was `held` before the run, and
+    without the reason a JSON decoder gives."""
 
     def offset(seconds: float, otherwise: str) -> str:
         delta = seconds - started
         return f"<now+{round(delta / ROUND_SECONDS) * ROUND_SECONDS}s>" if abs(delta) < CLOSE_SECONDS else otherwise
 
     text = ISO_TIME.sub(lambda m: offset(calendar.timegm(time.strptime(m[0], "%Y-%m-%dT%H:%M:%SZ")), m[0]), text)
-    text = SINCE.sub(lambda m: m[1] + offset(int(m[2]), m[2]), text)
+    text = SINCE.sub(lambda m: m[0] if m[2] in held else m[1] + offset(int(m[2]), m[2]), text)
     return DECODE_REASON.sub(lambda m: f"{m[1]}<reason>{m[2] or ''}", text)
 
 
 def run_step(binary: Path, fakes: Fakes, step: Step, work: Path) -> Observed:
     work.mkdir(exist_ok=True)
     fakes.load(step.replies)
+    before = work / SNAPSHOT
+    held = {found[2] for found in SINCE.finditer(before.read_text())} if before.is_file() else set()
     started = time.time()
     reader, writer = os.pipe()
     os.close(reader)
@@ -495,14 +537,14 @@ def run_step(binary: Path, fakes: Fakes, step: Step, work: Path) -> Observed:
     finally:
         os.close(writer)
     files = {
-        str(path.relative_to(work)): normalised(path.read_text(errors="surrogateescape"), started)
+        str(path.relative_to(work)): normalised(path.read_text(errors="surrogateescape"), started, held)
         for path in sorted(work.rglob("*"))
-        if path.is_file() and ".git" not in path.parts
+        if path.is_file() and os.access(path, os.R_OK) and ".git" not in path.parts
     }
     return Observed(
         done.returncode,
-        normalised((done.stdout or b"").decode(errors="surrogateescape"), started),
-        normalised(done.stderr.decode(errors="surrogateescape"), started),
+        normalised((done.stdout or b"").decode(errors="surrogateescape"), started, held),
+        normalised(done.stderr.decode(errors="surrogateescape"), started, held),
         fakes.calls(),
         files,
     )
@@ -513,6 +555,10 @@ def prepare(scenario: Scenario, work: Path, env: dict[str, str]) -> None:
     work.mkdir()
     for name, text in scenario.files.items():
         (work / name).write_text(text)
+    for name in scenario.directories:
+        (work / name).mkdir()
+    for name, mode in scenario.modes.items():
+        (work / name).chmod(mode)
     for name, to in scenario.links.items():
         (work / name).symlink_to(to)
     if scenario.remotes is None:
@@ -544,6 +590,8 @@ def where_they_part(rust: str, blood: str) -> str:
 def differences(rust: list[Observed], blood: list[Observed]) -> list[str]:
     found = []
     for number, (expected, actual) in enumerate(zip(rust, blood, strict=True), start=1):
+        if expected.code == HUNG:
+            found.append(f"  step {number} hung")
         for what in ("code", "stdout", "stderr", "calls", "files"):
             want, got = getattr(expected, what), getattr(actual, what)
             if want != got:

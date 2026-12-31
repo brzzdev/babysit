@@ -36,12 +36,15 @@ document.
 - **Usage errors have no colour.** Rust's `clap` colours them on a terminal.
 - **JSON errors are worded differently**, after `unreadable reply from …:` and
   `… is not a babysit snapshot file:`.
-- **One usage line is shorter.** For a repeated flag that is also given a value, as in
-  `--brief --brief=1`, `clap` lists every flag.
-- **Some malformed JSON is refused that Rust's `serde` reads**: an array where an object belongs, a
-  number for a `__typename`, and, in a snapshot file, a thread's `line` or `path` of the wrong type. No
-  forge sends these, and babysit saves none of them.
-- **A finished CLI call is noticed at once.** Rust checks every 10 ms.
+- **Some malformed JSON is read differently.** The port refuses an array where an object belongs, a
+  number for a `__typename`, and, in a snapshot file, a thread's `line` or `path` of the wrong type,
+  which Rust's `serde` reads. It reads an unpaired surrogate in a forge's reply as U+FFFD, where Rust
+  refuses the reply. No forge sends these, and babysit saves none of them.
+- **Paths must be UTF-8.** The port refuses any other as a usage error, where Rust passes it to the file
+  system.
+- **A deadline can pass late on a machine that slept.** A call's time limit stops counting during sleep,
+  so one under way can run for up to 60 seconds after waking. Rust rechecks the clock every 10 ms.
+- **A finished CLI call is noticed at once**, not at the next 10 ms check.
 
 The GraphQL queries and help text are copies, since Blood can't embed a file. `just compare` fails when
 either falls behind the Rust version, as it does for the version number.

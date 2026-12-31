@@ -179,27 +179,25 @@ priv fn GitLab.poll_job(target: Target, deadline: Option<Time>, mut hints: Hints
 priv fn GitLab.poll_pipeline(target: Target, deadline: Option<Time>, mut hints: Hints) -> Poll needs { Commands } fails { Failure } {
     let project = GitLab.project_of(target)
     let jobs = Paged.new<GitLab.Job>(.GitLab, "jobs")
-    let newest: Option<str> = .None
-    let first_page = true
-    loop {
+    let first: Option<GitLab.Pipeline> = .None
+    while !jobs.done() {
         let variables: Vec<str> = []
         jobs.ask(mut variables)
         let found = GitLab.ci_project(target, project, variables, deadline, mut hints)?
         let .Some(found) = move found else { fail GitLab.gone(target) }
         let .Some(page) = found.pipeline else { fail GitLab.gone(target) }
         jobs.take(page.jobs.take())?
-        if first_page {
-            newest = page.newest_job_id()
-        } else if newest != page.newest_job_id() {
+        if first is .Some(first) && first.newest_job_id() != page.newest_job_id() {
             fail GitLab.transient("a job was retried between pages")
         }
-        first_page = false
-        if jobs.done() {
-            // With no merge for it to block, a skipped pipeline passes as a skipped job in it does.
-            let ci = GitLab.ci(page, jobs.nodes, target.url, .Accepted)
-            return GitLab.ci_target_poll(target, page.sha, move ci, GitLab.job_assessment(page.status), page.finished_at)
+        if first.is_none() {
+            first = .Some(page)
         }
     }
+    let .Some(pipeline) = move first else { fail GitLab.gone(target) }
+    // With no merge for it to block, a skipped pipeline passes as a skipped job in it does.
+    let ci = GitLab.ci(pipeline, jobs.nodes, target.url, .Accepted)
+    GitLab.ci_target_poll(target, pipeline.sha, move ci, GitLab.job_assessment(pipeline.status), pipeline.finished_at)
 }
 
 /// Pages every connection to its end, failing the poll if the head or its CI source changes.

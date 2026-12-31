@@ -77,7 +77,8 @@ priv struct AnyVersionJson {
 
 /// Locks the snapshot file at `path` through `<path>.lock`.
 pub fn lock_snapshot_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { SnapshotFileError } {
-    let lock = open_created(lock_path(path), .ReadWriteCreate) catch {
+    // The lock needs no access to read, which its file may not give.
+    let lock = open_created(lock_path(path), .Append) catch {
         std.sys.IoError { kind, .. } => fail .Io(kind),
     }
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
@@ -99,7 +100,7 @@ pub fn unlock_snapshot_file(move lock: std.os.Fd) needs { std.sys.Fs } {
 pub fn SnapshotFile.read(path: str) -> SnapshotFile needs { std.sys.Fs } fails { SnapshotFileError } {
     let file = SnapshotFile { path: path.clone(), entries: [] }
     let .Some(bytes) = read_if_present(path)? else { return file }
-    let contents: ContentsJson = std.json.decode_bytes(bytes) catch {
+    let contents = decode_strictly<ContentsJson>(bytes) catch {
         bad => fail foreign(path, bad.format()),
     }
     if contents.version != VERSION {
@@ -108,12 +109,20 @@ pub fn SnapshotFile.read(path: str) -> SnapshotFile needs { std.sys.Fs } fails {
     let ContentsJson { version: _, targets } = contents
     for entry in move targets.into_entries() {
         let (url, json) = entry
-        file.put(entry_from(url, move json))
+        file.entries.push(entry_from(path, url, move json)?)
     }
+    file.entries.sort_by { a, b => a.url.cmp(b.url) }
     file
 }
 
-priv fn entry_from(key: str, move json: EntryJson) -> Entry {
+/// Decodes the whole of `bytes`, refusing the unpaired surrogates `std.json.decode_bytes` replaces.
+priv fn decode_strictly<T: std.Json>(bytes: Vec<u8>) -> T fails { std.json.Bad } {
+    let pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    pull.skip_value()?
+    std.json.decode_bytes(bytes)?
+}
+
+priv fn entry_from(source: str, key: str, move json: EntryJson) -> Entry fails { SnapshotFileError } {
     let EntryJson { forge_id, url: _, snapshot } = json
     let SnapshotJson { comments, head, reviews, state, threads: stored, reported: recorded } = snapshot
     let threads: Vec<Thread> = []
@@ -127,7 +136,7 @@ priv fn entry_from(key: str, move json: EntryJson) -> Entry {
     }
     let ReportedJson { absence, colour, merge, merge_head, red_unfinished } = recorded
     let reported = Reported {
-        absence: if absence is .Some(stored) { absence_from(stored) } else { .None },
+        absence: if absence is .Some(stored) { .Some(absence_from(source, stored)?) } else { .None },
         colour,
         merge,
         merge_head,
@@ -137,11 +146,20 @@ priv fn entry_from(key: str, move json: EntryJson) -> Entry {
     Entry { forge_id, url: key.clone(), snapshot: Snapshot { poll, reported } }
 }
 
-priv fn absence_from(json: std.json.Value) -> Option<Absence> {
-    if json.get_view("since") is .Some(since) && since.as_u64() is .Some(seconds) {
-        return .Some(.Since(seconds))
+priv fn absence_from(path: str, json: std.json.Value) -> Absence fails { SnapshotFileError } {
+    match json {
+        .Str { value } if value == "reported" => return .Reported,
+        .Object { keys, values } if keys.len() == 1 => {
+            if keys[0] == "since" && values[0].as_u64() is .Some(seconds) {
+                return .Since(seconds)
+            }
+            if keys[0] == "reported" && values[0] is .Null {
+                return .Reported
+            }
+        },
+        _ => {},
     }
-    .Some(.Reported)
+    fail foreign(path, "`absence` is neither `reported` nor a time")
 }
 
 /// The baseline held for `target`, guarding a reused path and re-keying a rename. Forge ids are
@@ -281,8 +299,13 @@ pub fn forget_snapshot_file(path: str) needs { std.sys.Fs } fails { SnapshotFile
 
 priv fn remove_snapshot(path: str) needs { std.sys.Fs } fails { SnapshotFileError } {
     if read_if_present(path)? is .Some(bytes) {
-        let _: AnyVersionJson = std.json.decode_bytes(bytes) catch {
+        let header = decode_strictly<AnyVersionJson>(bytes) catch {
             bad => fail foreign(path, bad.format()),
+        }
+        for (_, target) in header.targets.entries() {
+            if !is_representable(target) {
+                fail foreign(path, "number out of range")
+            }
         }
     }
     try {
@@ -291,6 +314,23 @@ priv fn remove_snapshot(path: str) needs { std.sys.Fs } fails { SnapshotFileErro
     } catch {
         std.sys.IoError { kind, .. } => fail .Io(kind),
     }
+}
+
+/// Whether every number in `json` fits a double, as Rust's reader asks.
+priv fn is_representable(json: std.json.Value) -> bool {
+    match json {
+        .List { items } => are_representable(items),
+        .Number { .. } => json.as_f64().is_some(),
+        .Object { values, .. } => are_representable(values),
+        _ => true,
+    }
+}
+
+priv fn are_representable(values: buf<std.json.Value>) -> bool {
+    for i in 0..values.len() {
+        if !is_representable(values[i]) { return false }
+    }
+    true
 }
 
 priv fn is_present(path: str) -> bool needs { std.sys.Fs } fails { SnapshotFileError } {
@@ -375,7 +415,11 @@ priv fn foreign(path: str, reason: str) -> SnapshotFileError {
     .Unreadable("$path is not a babysit snapshot file: $reason")
 }
 
+/// Deletes the file at `path`, refusing a directory as `unlink` does.
 pub fn remove_if_present(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(found) && found.kind is .Dir {
+        fail std.sys.IoError { kind: if std.os.linux() { .IsDir } else { .NotPermitted }, path: path.clone() }
+    }
     std.sys.Fs.remove(path) catch {
         error => {
             if !(error.kind is .NotFound) {

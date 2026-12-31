@@ -24,8 +24,8 @@ pub enum CommandError {
     Io(std.sys.IoKind)
 }
 
-/// Runs an external command to completion, killing it at the run's wall-clock `deadline` or once
-/// it has run for the call limit, whichever comes first.
+/// Runs an external command to completion, killing it at the run's `deadline` or once it has run for
+/// the call limit, whichever comes first. The time left stops counting while the machine sleeps.
 pub fn run_command(program: str, args: Vec<str>, deadline: Option<Time>) -> CommandOutput needs { Commands } fails { CommandError } {
     let command = std.sys.command(program)
     command.args = args.clone()
@@ -33,7 +33,7 @@ pub fn run_command(program: str, args: Vec<str>, deadline: Option<Time>) -> Comm
     command.timeout_ns = match deadline {
         // A budget of 0 would mean none at all.
         .Some(end) => std.num.max(Time.now().nanos_until(end, CALL_LIMIT_SECONDS), 1),
-        .None => Time.from_unix(0).nanos_until(Time.from_unix(CALL_LIMIT_SECONDS.to_u64()), CALL_LIMIT_SECONDS),
+        .None => (CALL_LIMIT_SECONDS * NANOS_PER_SECOND).to_u64(),
     }
     collect(command) catch {
         std.sys.IoError { kind, .. } if kind is .TimedOut => {
