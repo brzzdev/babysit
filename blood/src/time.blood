@@ -1,19 +1,9 @@
 namespace babysit
 
-const DAYS_PER_CENTURY: u64 = 36_524
-/// One era, after which the Gregorian calendar repeats.
-const DAYS_PER_ERA: u64 = 146_097
-/// March to July, the 31-30-31-30-31 run the month formula is built on.
-const DAYS_PER_FIVE_MONTHS: u64 = 153
-const DAYS_PER_FOUR_COMMON_YEARS: u64 = 1_460
-const DAYS_PER_YEAR: u64 = 365
-/// From 0000-03-01, where the shifted calendar starts its years, to 1970-01-01.
-const EPOCH_DAYS_SINCE_SHIFTED_ORIGIN: u64 = 719_468
 const NANOS_PER_SECOND: i64 = 1_000_000_000
-const SECONDS_PER_DAY: u64 = 86_400
+const SECONDS_PER_DAY: i64 = 86_400
 pub const SECONDS_PER_HOUR: u64 = 3_600
 pub const SECONDS_PER_MINUTE: u64 = 60
-const YEARS_PER_ERA: u64 = 400
 
 /// A wall-clock time since the Unix epoch, reaching further than `std.time.Timestamp`.
 @derive(Copy, Eq, Ord)
@@ -67,30 +57,9 @@ pub fn Time.sleep_until(until: Time) needs { std.sys.Clock } {
     }
 }
 
-/// Formats `t` as RFC 3339 UTC to the second, using Howard Hinnant's `civil_from_days`.
+/// Formats `t` as RFC 3339 UTC to the second.
 pub fn Time.rfc3339(t: Time) -> str {
-    let seconds = t.seconds.to_u64()
-    let second_of_day = seconds % SECONDS_PER_DAY
-    let shifted = seconds / SECONDS_PER_DAY + EPOCH_DAYS_SINCE_SHIFTED_ORIGIN
-    let era = shifted / DAYS_PER_ERA
-    let day_of_era = shifted % DAYS_PER_ERA
-    let leapless = day_of_era - day_of_era / DAYS_PER_FOUR_COMMON_YEARS + day_of_era / DAYS_PER_CENTURY
-    let year_of_era = (leapless - day_of_era / (DAYS_PER_ERA - 1)) / DAYS_PER_YEAR
-    let day_of_year = day_of_era - (DAYS_PER_YEAR * year_of_era + year_of_era / 4 - year_of_era / 100)
-    let shifted_month = (5 * day_of_year + 2) / DAYS_PER_FIVE_MONTHS
-    let day = day_of_year - (DAYS_PER_FIVE_MONTHS * shifted_month + 2) / 5 + 1
-    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 }
-    let leap = if month <= 2 { 1 } else { 0 }
-    let year = year_of_era + era * YEARS_PER_ERA + leap
-    let hour = second_of_day / SECONDS_PER_HOUR
-    let minute = second_of_day % SECONDS_PER_HOUR / SECONDS_PER_MINUTE
-    let second = second_of_day % SECONDS_PER_MINUTE
-    let date = "${padded(year, 4)}-${padded(month, 2)}-${padded(day, 2)}"
-    "${date}T${padded(hour, 2)}:${padded(minute, 2)}:${padded(second, 2)}Z"
-}
-
-priv fn padded(number: u64, width: u64) -> str {
-    let digits = "$number"
-    let zeros = std.num.max(width, digits.len()) - digits.len()
-    "${std.text.repeat("0", zeros)}$digits"
+    let on_first_day = std.time.utc(std.time.Timestamp { ns: t.seconds % SECONDS_PER_DAY * NANOS_PER_SECOND })
+    let date = std.time.civil_from_days(t.seconds / SECONDS_PER_DAY)
+    std.time.format_datetime_utc(std.time.DateTime { date, time: on_first_day.time })
 }

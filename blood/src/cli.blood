@@ -121,8 +121,11 @@ pub fn Command.parse(given: Vec<str>) -> Command fails { UsageError } {
         let word = given[at].clone()
         at += 1
         if only_targets || word == "-" || !word.starts_with("-") {
-            let awaited = !only_targets && reader.pending is .Value(_, .None)
-            reader.take_word(word, awaited)?
+            if !only_targets && reader.pending is .Value(flag, .None) {
+                reader.pending = .Value(flag, .Some(word))
+                continue
+            }
+            reader.take_target(word)?
         } else if word == "--" {
             only_targets = true
         } else if word.starts_with("--") {
@@ -139,12 +142,7 @@ pub fn Command.parse(given: Vec<str>) -> Command fails { UsageError } {
     .Watch(reader.args.clone())
 }
 
-/// A word that isn't a flag: the value the last flag awaits, or a target.
-priv fn Reader.take_word(mut r: Reader, word: str, awaited: bool) fails { UsageError } {
-    if awaited && r.pending is .Value(flag, _) {
-        r.pending = .Value(flag, .Some(word.clone()))
-        return
-    }
+priv fn Reader.take_target(mut r: Reader, word: str) fails { UsageError } {
     if r.pending is .Targets(targets) {
         let more = targets.clone()
         more.push(word.clone())
@@ -358,8 +356,8 @@ priv fn Reader.similar_flag(r: Reader, name: str) -> Option<Flag> {
 
 /// The Jaro similarity of two strings, from 0 to 1.
 priv fn jaro(a: str, b: str) -> f64 {
-    let left = chars_of(a)
-    let right = chars_of(b)
+    let left = [char for char in std.text.chars(a)]
+    let right = [char for char in std.text.chars(b)]
     if left.is_empty() || right.is_empty() {
         return if left.len() == right.len() { 1.0 } else { 0.0 }
     }
@@ -397,17 +395,6 @@ priv fn jaro(a: str, b: str) -> f64 {
     let matches = seen.to_f64()
     let ordered = (seen - displaced / 2).to_f64()
     (matches / left.len().to_f64() + matches / right.len().to_f64() + ordered / matches) / 3.0
-}
-
-priv fn chars_of(s: str) -> Vec<std.text.Char> {
-    let chars: Vec<std.text.Char> = []
-    let at: u64 = 0
-    while at < s.len() {
-        let next = std.text.decode_char(s, at)
-        chars.push(next.c)
-        at += next.len
-    }
-    chars
 }
 
 /// Whole seconds, minutes, or hours, or a bare zero, in seconds.

@@ -247,7 +247,7 @@ priv fn collapsed(text: str) -> str {
     let word_from: u64 = 0
     while at < text.len() {
         let decoded = std.text.decode_char(text, at)
-        if is_whitespace(decoded.c) {
+        if std.text.is_whitespace(decoded.c) {
             push_word(mut words, text[word_from..at])
             word_from = at + decoded.len
         }

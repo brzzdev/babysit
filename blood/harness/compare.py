@@ -345,6 +345,10 @@ def snapshot_scenarios(baselines: Baselines) -> Iterator[Scenario]:
             entry["snapshot"].setdefault("reported", {})["absence"] = absence
         args = [*RUN, "--until", "absent_ci=true", url]
         yield one(f"snapshot with absence {absence!r}", args, resolve + polls["github/poll_fresh_head"], files={SNAPSHOT: json.dumps(fresh)})
+    for minutes in (13, 16):
+        for entry in fresh["targets"].values():
+            entry["snapshot"]["reported"]["absence"] = {"since": int(time.time()) - minutes * 60}
+        yield one(f"no checks for {minutes} minutes", [*RUN, url], resolve + polls["github/poll_fresh_head"], files={SNAPSHOT: json.dumps(fresh)})
     held = baselines.files("github change", "github/poll")[SNAPSHOT]
     key = f'    "{url}": {{'
     for moved in ("https://github.com/brzzdev/old/pull/15", "https://ghe.example.com/o/r/pull/1"):
@@ -568,7 +572,7 @@ def checkout_scenarios() -> Iterator[Scenario]:
 def paced_scenarios() -> Iterator[Scenario]:
     """Runs that wait, which take real seconds."""
     resolve, poll, red = fixture("github/resolve"), fixture("github/poll"), fixture("github/poll_red")
-    limited, unavailable = fixture("github/poll_rate_limited"), fixture("github/poll_unavailable")
+    limited, unavailable = fixture("github/poll_rate_limited"), Reply(b"HTTP/2.0 503 Unavailable\r\n\r\n{}", 1)
     soon = Reply(b"HTTP/2.0 429 Slow\r\nRetry-After: 1\r\n\r\n{}", 1)
     waits = ["--snapshot", SNAPSHOT, "--interval", "1s", "--timeout"]
     yield one("an event on a later poll", [*waits, "8s", GITHUB_PR], [resolve, poll, poll, red])

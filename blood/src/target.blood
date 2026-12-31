@@ -138,9 +138,9 @@ priv fn choose_project(given: str, forge: Forge, remotes: Vec<Remote>, unclaimed
     }
     let recorded = if on_github { gh_default(resolved) } else { glab_default(resolved) }
     let chosen: u64 = 0
-    if recorded is .Some(choice) {
-        let .Some(at) = remotes.find_index({ remote => remote.name == choice.0 }) else {
-            fail misused(given, "can't use $chosen_by remote `${choice.0}`, which isn't on a $forge_name host")
+    if recorded is .Some((name, _)) {
+        let .Some(at) = remotes.find_index({ remote => remote.name == name }) else {
+            fail misused(given, "can't use $chosen_by remote `$name`, which isn't on a $forge_name host")
         }
         chosen = at
     } else {
@@ -157,8 +157,8 @@ priv fn choose_project(given: str, forge: Forge, remotes: Vec<Remote>, unclaimed
         }
     }
     let path = remotes[chosen].path.clone()
-    if recorded is .Some(choice) && choice.1 != RESOLVED_BASE {
-        path = choice.1.clone()
+    if recorded is .Some((_, project)) && project != RESOLVED_BASE {
+        path = project.clone()
     }
     if !is_project_path(forge, path) {
         fail misused(given, "can't use the remote project `$path`")
@@ -231,18 +231,18 @@ priv fn parse_remotes(listing: str) -> Vec<Remote> {
     let lines = listing.lines()
     let remotes: Vec<Remote> = []
     for line in lines {
-        let .Some(fetch) = remote_url(line, " (fetch)") else { continue }
+        let .Some((name, fetch_url)) = remote_url(line, " (fetch)") else { continue }
         let push_url: Option<str> = .None
         for other in lines {
-            if remote_url(other, " (push)") is .Some(push) && push.0 == fetch.0 {
-                push_url = .Some(push.1.clone())
+            if remote_url(other, " (push)") is .Some((pushed_name, url)) && pushed_name == name {
+                push_url = .Some(url.clone())
             }
         }
-        let fetched = split_remote_url(fetch.1)
+        let fetched = split_remote_url(fetch_url)
         let pushed: Option<(str, str)> = if push_url is .Some(url) { split_remote_url(url) } else { .None }
         let prefers_pushed = fetched.is_none() || !names_project(fetched) && names_project(pushed)
-        let .Some(located) = if prefers_pushed { pushed } else { fetched } else { continue }
-        remotes.push(Remote { authority: located.0.clone(), name: fetch.0.clone(), path: located.1.clone() })
+        let .Some((authority, path)) = if prefers_pushed { pushed } else { fetched } else { continue }
+        remotes.push(Remote { authority, name, path })
     }
     remotes
 }

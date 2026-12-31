@@ -159,13 +159,7 @@ pub fn GitLab.MergeRequestPage.merge(page: GitLab.MergeRequestPage) -> Option<Me
 pub fn GitLab.MergeRequestPage.change(page: GitLab.MergeRequestPage) -> (Option<str>, Option<Account>) {
     match page.state {
         .Closed => (page.closed_at.clone(), .None),
-        .Merged => {
-            let by: Option<Account> = .None
-            if page.merge_user is .Some(user) {
-                by = .Some(user.account())
-            }
-            (page.merged_at.clone(), by)
-        },
+        .Merged => (page.merged_at.clone(), GitLab.optional_account(page.merge_user)),
         .Locked | .Opened => (.None, .None),
     }
 }

@@ -543,7 +543,7 @@ priv fn GitLab.reply(move note: GitLab.Note) -> Comment {
     }
 }
 
-priv fn GitLab.optional_account(user: Option<GitLab.User>) -> Option<Account> {
+pub fn GitLab.optional_account(user: Option<GitLab.User>) -> Option<Account> {
     if user is .Some(known) { .Some(known.account()) } else { .None }
 }
 

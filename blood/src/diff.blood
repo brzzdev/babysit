@@ -256,7 +256,7 @@ priv fn comment_events(baseline: Poll, poll: Poll) -> Vec<Event> {
     for thread in poll.threads {
         for comment in thread.comments {
             let .Some(body) = threaded_body(baseline, thread, comment.id) else {
-                events.push(thread_comment(thread, comment, comment == thread.comments[0]))
+                events.push(thread_comment(thread, comment))
                 continue
             }
             if body != comment.body {
@@ -399,8 +399,8 @@ priv fn comment_edited(comment: Comment, thread_id: Option<str>, reply_to: Optio
     }
 }
 
-priv fn thread_comment(thread: Thread, comment: Comment, opens: bool) -> Event {
-    let detail: Detail = if opens {
+priv fn thread_comment(thread: Thread, comment: Comment) -> Event {
+    let detail: Detail = if comment == thread.comments[0] {
         .ThreadOpened {
             thread_id: thread.id.clone(),
             comment_id: comment.id.clone(),

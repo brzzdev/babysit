@@ -18,7 +18,7 @@ It needs Blood 0.0.28, Python 3.12 or later, `cc`, and [`just`](https://just.sys
 | `just compare files waits` | Runs only the groups named |
 | `just bench` | Benchmarks both, built for size and for speed |
 | `just bench-builds` | Times cold and incremental builds |
-| `just lint` | Typechecks and lints the port |
+| `just lint` | Typechecks and lints the port, with four advisories where a failure is dropped on purpose |
 
 ## How they are compared
 
@@ -27,7 +27,7 @@ It needs Blood 0.0.28, Python 3.12 or later, `cc`, and [`just`](https://just.sys
 exit code, stdout, stderr, each call's arguments, and the bytes of every file left behind. The scenarios
 cover arguments, every recorded poll after every other of its kind, rules and conditions, held workflows
 and required checks, replies and snapshot files with one field changed, locks and links, checkouts, rate
-limits, retries, and deadlines.
+limits, retries, and deadlines. None waits the minute it takes to see a rate limit's wait double.
 
 Two things are evened out first: times near now, and the reason a JSON decoder gives for refusing a
 document.
@@ -38,14 +38,16 @@ document.
 - **Control characters in a usage error are kept.** Rust strips them when stderr isn't a terminal.
 - **JSON errors are worded differently**, after `unreadable reply from …:` and
   `… is not a babysit snapshot file:`.
-- **Some malformed JSON is read differently.** No forge sends any of it, and babysit saves none.
-  - The port refuses some that Rust's `serde` reads: an array where an object belongs, and a number for
-    a `__typename`. In a snapshot file, it also refuses a thread's `line` or `path` of the wrong type,
-    an enum's value spelled as an object, and an unpaired surrogate or 128 levels of nesting in an
-    unknown field.
-  - It reads some that Rust refuses: an unpaired surrogate in a forge's reply, as U+FFFD, and, in some
-    unknown fields of one, a number that overflows a double. `forget` deletes a file with such a number,
-    or one that nests 126 levels deep.
+- **Some malformed JSON is read differently.** No forge sends any of it, and babysit saves none, so it
+  takes a snapshot file damaged or edited by hand.
+  - The port checks a whole document, where Rust's `serde` skips most unknown fields. So 128 levels of
+    nesting in one, or, in a snapshot file, invalid UTF-8 or an unpaired surrogate, is refused.
+  - The port refuses some values that `serde` reads: an array where an object belongs, a number for a
+    `__typename`, and, in a snapshot file, a thread's `line` or `path` that is repeated or of the wrong
+    type, and an enum's value spelled as an object.
+  - The port reads some that Rust refuses: a number in an unknown field that overflows a double, and an
+    unpaired surrogate in a forge's reply, as U+FFFD. `forget` also deletes a file that nests 126 levels
+    deep.
 - **Paths must be UTF-8.** The port refuses any other as a usage error, where Rust passes it to the file
   system. With `CLICOLOR_FORCE` or `GH_FORCE_TTY` set, it also keeps environment variables that aren't
   UTF-8 from the CLIs it runs.

@@ -121,13 +121,13 @@ pub fn split_words(given: str) -> Vec<str> fails { Invalid } {
     let at: u64 = 0
     while at < given.len() {
         let decoded = std.text.decode_char(given, at)
-        let char: u32 = decoded.c
+        let char = decoded.c
         if escaped {
             escaped = false
         } else if quoted {
             escaped = char == '\\'
             quoted = char != '"'
-        } else if is_whitespace(char) {
+        } else if std.text.is_whitespace(char) {
             if start is .Some(from) {
                 words.push(given[from..at].clone())
             }

@@ -92,7 +92,7 @@ priv fn unforced_environment() -> Option<Vec<str>> needs { std.sys.Env } {
     }
     let entries: Vec<str> = []
     for entry in std.sys.Env.vars() {
-        if entry.0 != TERMINAL_FORCING[0] && entry.0 != TERMINAL_FORCING[1] {
+        if !(TERMINAL_FORCING.any { name => name == entry.0 }) {
             entries.push("${entry.0}=${entry.1}")
         }
     }
