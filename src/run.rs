@@ -694,12 +694,24 @@ struct Schedule {
     once: bool,
 }
 
-/// A host's rate-limit standing since its last successful poll.
+/// A host's rate-limit standing since calls last polled it with none limited.
 #[derive(Default)]
 struct Cooldown {
-    /// Consecutive rate limits that named no wait, or one of zero.
+    /// Times calls made together were rate limited with no wait named, or one of zero.
     backoffs: u32,
     until: Option<SystemTime>,
+    verdict: Verdict,
+}
+
+/// What calls made together say of their host's backoff; the greatest decides, in whatever order
+/// they land.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Verdict {
+    #[default]
+    Silent,
+    Polled,
+    LimitedNamingWait,
+    LimitedNamingNone,
 }
 
 impl Schedule {
@@ -782,6 +794,7 @@ impl Schedule {
                 landed[index] = Some(Landed { answer, at, wait });
             }
         });
+        self.settle_backoffs();
         let mut noted = HashSet::new();
         for (request, landed) in requests.iter().zip(&mut landed) {
             if let Some(landed) = landed
@@ -808,10 +821,11 @@ impl Schedule {
             .fold(self.interval, Duration::max)
     }
 
-    /// Records a complete successful poll at `now`: the backoff restarts, and a spent quota holds
-    /// the host until the refill it returns, unless `once`.
+    /// Records a complete successful poll at `now`: a spent quota holds the host until the refill
+    /// it returns, unless `once`.
     fn polled(&mut self, host: &str, hints: Hints, now: SystemTime) -> Option<SystemTime> {
-        self.hosts.entry(host.to_owned()).or_default().backoffs = 0;
+        let cooldown = self.hosts.entry(host.to_owned()).or_default();
+        cooldown.verdict = cooldown.verdict.max(Verdict::Polled);
         if self.once {
             return None;
         }
@@ -864,7 +878,7 @@ impl Schedule {
     }
 
     /// When the host may be called again: a `retry-after` above zero, the quota reset, or a
-    /// doubling backoff, which calls limited together share; `once` holds nothing.
+    /// doubling backoff, unless it is held for longer already; `once` holds nothing.
     fn rate_limited(&mut self, host: &str, hints: Hints, now: SystemTime) -> Option<SystemTime> {
         if self.once {
             return None;
@@ -875,21 +889,36 @@ impl Schedule {
             .filter(|after| !after.is_zero())
             .map(|after| now + after)
             .or(refill(hints, now));
-        let held = cooldown.until.filter(|until| *until > now);
-        let until = named.max(held).unwrap_or_else(|| {
-            let doublings = 2u32.saturating_pow(cooldown.backoffs);
-            cooldown.backoffs += 1;
-            now + RATE_LIMIT_WAIT
-                .saturating_mul(doublings)
-                .min(RATE_LIMIT_WAIT_MAX)
-        });
-        cooldown.until = Some(until);
-        Some(until)
+        let (until, verdict) = match named {
+            Some(until) => (until, Verdict::LimitedNamingWait),
+            None => (now + backoff(cooldown.backoffs), Verdict::LimitedNamingNone),
+        };
+        cooldown.until = cooldown.until.max(Some(until));
+        cooldown.verdict = cooldown.verdict.max(verdict);
+        cooldown.until
+    }
+
+    /// Moves each host's backoff on by what the calls that have all landed said of it.
+    fn settle_backoffs(&mut self) {
+        for cooldown in self.hosts.values_mut() {
+            match mem::take(&mut cooldown.verdict) {
+                Verdict::Silent | Verdict::LimitedNamingWait => {}
+                Verdict::Polled => cooldown.backoffs = 0,
+                Verdict::LimitedNamingNone => cooldown.backoffs += 1,
+            }
+        }
     }
 }
 
+/// The wait after a rate limit naming none, `backoffs` of them having come before it.
+fn backoff(backoffs: u32) -> Duration {
+    RATE_LIMIT_WAIT
+        .saturating_mul(2u32.saturating_pow(backoffs))
+        .min(RATE_LIMIT_WAIT_MAX)
+}
+
 fn notify_retry(stderr: &mut impl Write, call: &Call, wait: Duration, reason: &str) {
-    let Call { kind, name, .. } = call;
+    let Call { kind, name } = call;
     let wait = wait.as_secs();
     let _ = writeln!(
         stderr,
@@ -1003,6 +1032,7 @@ fn wrote(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs::{self, File};
     use std::io;
     use std::os::unix::fs::PermissionsExt;
@@ -1219,6 +1249,30 @@ mod tests {
 
     fn step(url: &'static str, result: Result<(Poll, Hints), Failure>) -> Step {
         (url, Box::new(move |_| result))
+    }
+
+    thread_local! {
+        /// Dropped as the call's thread ends, which is after its answer is sent.
+        static ANSWERED: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
+
+    /// Polls made together whose answers land in the order of `steps`.
+    fn in_turn(steps: impl IntoIterator<Item = Step>) -> Vec<Step> {
+        let mut previous: Option<mpsc::Receiver<()>> = None;
+        let ordered = steps.into_iter().map(|(url, answer)| {
+            let (answered, next) = mpsc::channel();
+            let turn = previous.replace(next);
+            let answer = move |clock: &FakeClock| {
+                if let Some(turn) = turn {
+                    let ended = turn.recv_timeout(SIBLING_LIMIT);
+                    assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected));
+                }
+                ANSWERED.set(Some(answered));
+                answer(clock)
+            };
+            (url, Box::new(answer) as _)
+        });
+        ordered.collect()
     }
 
     fn auth_failure() -> Failure {
@@ -2194,17 +2248,13 @@ mod tests {
             None,
         );
 
-        let (answered, wait) = mpsc::channel();
-        let last = move |_: &FakeClock| {
-            wait.recv_timeout(SIBLING_LIMIT).unwrap();
-            Ok((poll(&["1", "3"]), Hints::default()))
-        };
-        let first = move |_: &FakeClock| {
-            answered.send(()).unwrap();
-            Ok((poll(&["1", "2"]), Hints::default()))
-        };
-
-        let (code, envelope) = watch(&args, vec![(OTHER, Box::new(last)), (URL, Box::new(first))]);
+        let (code, envelope) = watch(
+            &args,
+            in_turn([
+                returns(URL, poll(&["1", "2"])),
+                returns(OTHER, poll(&["1", "3"])),
+            ]),
+        );
 
         assert_eq!(code, 0);
         let events: Vec<_> = envelope["events"]
@@ -2898,25 +2948,34 @@ mod tests {
         let sandbox = Sandbox::new("limited-together");
         seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
         let third = "https://github.com/o/r/pull/3";
-        let limited = |url| fails(url, rate_limited(Hints::default()));
+        let limited = |url, hints| fails(url, rate_limited(hints));
+        let mut polls = in_turn([
+            limited(URL, Hints::default()),
+            limited(OTHER, Hints::default()),
+            returns(third, poll(&["1"])),
+        ]);
+        polls.extend(in_turn([
+            returns(third, poll(&["1"])),
+            limited(URL, retry_after(5)),
+            limited(OTHER, Hints::default()),
+        ]));
+        polls.extend([
+            returns(URL, poll(&["1", "2"])),
+            returns(OTHER, poll(&["1"])),
+            returns(third, poll(&["1"])),
+        ]);
 
         let traced = trace(
             &args(&[URL, OTHER, third], &sandbox.snapshot(), None),
-            vec![
-                limited(URL),
-                limited(OTHER),
-                returns(third, poll(&["1"])),
-                returns(URL, poll(&["1", "2"])),
-                returns(OTHER, poll(&["1"])),
-                returns(third, poll(&["1"])),
-            ],
+            polls,
         );
 
         assert!(woke(&traced));
-        assert_eq!(seconds(&traced), [0, 0, 0, 60, 60, 60]);
+        assert_eq!(seconds(&traced), [0, 0, 0, 60, 60, 60, 180, 180, 180]);
         assert_eq!(
             traced.stderr,
-            "babysit: rate limited on github.com, waiting until 2026-10-20T19:20:17Z\n"
+            "babysit: rate limited on github.com, waiting until 2026-10-20T19:20:17Z\n\
+             babysit: rate limited on github.com, waiting until 2026-10-20T19:22:17Z\n"
         );
     }
 
