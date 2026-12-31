@@ -501,8 +501,7 @@ impl<'a> Comments<'a> {
 fn recent_since(known: &[Comment]) -> Option<String> {
     let newest = known
         .iter()
-        .flat_map(|comment| [Some(&comment.at), comment.edited_at.as_ref()])
-        .flatten()
+        .map(|comment| comment.edited_at.as_ref().unwrap_or(&comment.at))
         .max()?;
     let since = parse_rfc3339(newest)?.checked_sub(RECENT_OVERLAP)?;
     Some(rfc3339(since))
@@ -1819,7 +1818,6 @@ mod tests {
 
     #[test]
     fn a_comment_count_the_recent_ones_do_not_explain_walks_every_comment() {
-        let after_a_deletion = 1001..=1101;
         let exec = Script::new([
             issue_page(
                 " -F comments=false -F recent=true",
@@ -1834,8 +1832,16 @@ mod tests {
                 "",
                 "comments",
                 &json!({
-                    "nodes": after_a_deletion.clone().map(unedited).collect::<Vec<_>>(),
-                    "pageInfo": { "endCursor": "WALK_1", "hasNextPage": false },
+                    "nodes": (1001..=1100).map(unedited).collect::<Vec<_>>(),
+                    "pageInfo": { "endCursor": "WALK_1", "hasNextPage": true },
+                }),
+            ),
+            issue_page(
+                " -f commentsAfter=WALK_1",
+                "comments",
+                &json!({
+                    "nodes": [unedited(1101)],
+                    "pageInfo": { "endCursor": "WALK_2", "hasNextPage": false },
                 }),
             ),
         ]);
@@ -1844,7 +1850,7 @@ mod tests {
 
         let (poll, _) = polled.unwrap();
         let ids = poll.comments.iter().map(|comment| comment.id.clone());
-        assert!(ids.eq(after_a_deletion.map(|id| id.to_string())));
+        assert!(ids.eq((1001..=1101).map(|id| id.to_string())));
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub const SECONDS_PER_MINUTE: u64 = 60;
 const SLEEP_SLICE: Duration = Duration::from_secs(1);
 const YEARS_PER_ERA: u64 = 400;
 
-pub trait Clock {
+pub trait Clock: Sync {
     fn now(&self) -> SystemTime;
     fn sleep_until(&self, until: SystemTime);
 }

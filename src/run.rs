@@ -27,6 +27,8 @@ use crate::target::{self, Locator};
 const CALLS_PER_HOST: usize = 16;
 /// Consecutive failed polls of one target that end the run.
 const GIVE_UP_AFTER: u32 = 10;
+/// Kept well inside GitHub's `RECENT_OVERLAP`: an edit made during a longer poll can be lost.
+const POLL_LIMIT: Duration = Duration::from_hours(1);
 const RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 const RATE_LIMIT_WAIT_MAX: Duration = Duration::from_mins(15);
 
@@ -253,6 +255,24 @@ enum Fallout {
 impl Tracked {
     fn baseline(&self) -> Option<&Snapshot> {
         self.polled.as_ref().or(self.stored.as_ref())
+    }
+
+    /// Polls the target, failing a poll that overran `POLL_LIMIT`.
+    fn poll(
+        &self,
+        backend: &dyn Backend,
+        clock: &impl Clock,
+        deadline: Option<SystemTime>,
+    ) -> Result<(Poll, Hints), Failure> {
+        let known = self.baseline().map(|baseline| &baseline.poll);
+        let started = clock.now();
+        let (poll, hints) = backend.poll(&self.target, known, deadline)?;
+        let took = clock.now().duration_since(started);
+        if took.is_ok_and(|took| took > POLL_LIMIT) {
+            let message = format!("the poll took over {}s", POLL_LIMIT.as_secs());
+            return Err(Failure::transient(self.target.forge, &message).paced(hints));
+        }
+        Ok((poll, hints))
     }
 }
 
@@ -483,8 +503,7 @@ impl<'a> Watch<'a> {
             &requests,
             |tracked| {
                 let backend = backends.of(tracked.target.forge);
-                let known = tracked.baseline().map(|baseline| &baseline.poll);
-                backend.poll(&tracked.target, known, deadline)
+                tracked.poll(backend, clock, deadline)
             },
             Schedule::polled,
             |tracked, poll, at| {
@@ -2527,6 +2546,24 @@ mod tests {
 
         assert!(woke(&traced));
         assert_eq!(seconds(&traced), [0, 100]);
+    }
+
+    #[test]
+    fn a_poll_that_overruns_its_limit_is_retried_against_the_old_baseline() {
+        let sandbox = Sandbox::new("overrun-poll");
+        seed(&sandbox.snapshot(), URL, NODE_ID, &["1"]);
+        let answer = || poll(&["1", "2"]);
+
+        let traced = trace(
+            &args(&[URL], &sandbox.snapshot(), None),
+            vec![
+                slow(URL, 3601, Ok((answer(), Hints::default()))),
+                returns(URL, answer()),
+            ],
+        );
+
+        assert!(woke(&traced));
+        assert_eq!(seconds(&traced), [0, 3631]);
     }
 
     #[test]
