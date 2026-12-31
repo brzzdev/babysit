@@ -83,18 +83,8 @@ priv fn drain(mut child: std.sys.IoChild, mut stdout: std.bytes.Bytes, mut stder
 
 /// This process's environment without `TERMINAL_FORCING`, or `.None` to hand it down whole.
 priv fn unforced_environment() -> Option<Vec<str>> needs { std.sys.Env } {
-    let forced = false
-    for name in TERMINAL_FORCING {
-        forced = forced || std.sys.Env.var_bytes(name).is_some()
-    }
-    if !forced {
+    if TERMINAL_FORCING.all({ name => std.sys.Env.var_bytes(name).is_none() }) {
         return .None
     }
-    let entries: Vec<str> = []
-    for entry in std.sys.Env.vars() {
-        if !(TERMINAL_FORCING.any { name => name == entry.0 }) {
-            entries.push("${entry.0}=${entry.1}")
-        }
-    }
-    .Some(entries)
+    .Some(["$name=$value" for (name, value) in std.sys.Env.vars() if TERMINAL_FORCING.all({ forcing => forcing != name })])
 }

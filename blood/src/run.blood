@@ -415,12 +415,8 @@ priv fn Watch.is_pollable(w: Watch, host: str) -> bool {
 }
 
 priv fn Watch.viewer_id(w: Watch, host: str) -> Option<str> {
-    for viewer in w.viewers {
-        if viewer.host == host {
-            return viewer.id.clone()
-        }
-    }
-    .None
+    let viewer = w.viewers.find({ viewer => viewer.host == host })?
+    viewer.id.clone()
 }
 
 /// Records what ends the run, unless the round already has.

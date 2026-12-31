@@ -36,6 +36,7 @@ document.
 
 - **Help and usage errors have no colour.** Rust's `clap` styles them on a terminal.
 - **Control characters in a usage error are kept.** Rust strips them when stderr isn't a terminal.
+- **Help and usage always say `babysit`**, where Rust gives the name it was run under.
 - **JSON errors are worded differently**, after `unreadable reply from …:` and
   `… is not a babysit snapshot file:`.
 - **Some malformed JSON is read differently.** No forge sends any of it, and babysit saves none, so it
@@ -48,9 +49,9 @@ document.
   - The port reads some that Rust refuses: a number in an unknown field that overflows a double, and an
     unpaired surrogate in a forge's reply, as U+FFFD. `forget` also deletes a file that nests 126 levels
     deep.
-- **Paths must be UTF-8.** The port refuses any other as a usage error, where Rust passes it to the file
-  system. With `CLICOLOR_FORCE` or `GH_FORCE_TTY` set, it also keeps environment variables that aren't
-  UTF-8 from the CLIs it runs.
+- **Arguments must be UTF-8.** The port refuses any other as a usage error before it reads the rest, even
+  after `--help`, where Rust passes a path on to the file system. With `CLICOLOR_FORCE` or
+  `GH_FORCE_TTY` set, it also keeps environment variables that aren't UTF-8 from the CLIs it runs.
 - **A deadline can pass late on a machine that slept.** A call's time limit stops counting during sleep,
   so one under way can run for up to 60 seconds after waking. Rust rechecks the clock every 10 ms.
 - **A finished CLI call is noticed at once**, not at the next 10 ms check.

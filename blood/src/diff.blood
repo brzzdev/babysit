@@ -351,16 +351,15 @@ priv fn on_target(poll: Poll, move detail: Detail) -> Event {
 }
 
 priv fn ci_report(head: str, ci: Ci, colour: Colour) -> CiReport {
-    let report = CiReport { colour, head_sha: head.clone(), checks: [], warnings: [] }
-    for check in ci.checks {
-        if check.deciding && (check.assessment == .Failed || check.assessment == .Waiting) {
-            report.checks.push(check_report(check))
-        }
-        if !check.deciding && check.assessment == .Failed {
-            report.warnings.push(check_report(check))
-        }
+    CiReport {
+        colour,
+        head_sha: head.clone(),
+        checks: [
+            check_report(check) for check in ci.checks
+            if check.deciding && (check.assessment == .Failed || check.assessment == .Waiting)
+        ],
+        warnings: [check_report(check) for check in ci.checks if !check.deciding && check.assessment == .Failed],
     }
-    report
 }
 
 priv fn check_report(check: Check) -> CheckReport {

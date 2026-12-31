@@ -12,11 +12,11 @@ pub fn cut_last(s: str, sep: str) -> Option<(str, str)> {
 }
 
 pub fn without_prefix(s: str, prefix: str) -> Option<str> {
-    .Some(s.strip_prefix(prefix) catch { NotFound { .. } => return .None })
+    (try s.strip_prefix(prefix)).ok()
 }
 
 pub fn without_suffix(s: str, suffix: str) -> Option<str> {
-    .Some(s.strip_suffix(suffix) catch { NotFound { .. } => return .None })
+    (try s.strip_suffix(suffix)).ok()
 }
 
 pub fn is_digits(s: str) -> bool {

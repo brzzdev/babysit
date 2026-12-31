@@ -266,10 +266,7 @@ priv fn GitLab.poll_pages(target: Target, deadline: Option<Time>, mut hints: Hin
         }
     }
     let (comments, threads) = GitLab.conversation(notes.nodes)
-    let reviews: Vec<Review> = []
-    for user in approvers.nodes {
-        reviews.push(GitLab.reviewer_standing(target, user.account(), .Approved))
-    }
+    let reviews = [GitLab.reviewer_standing(target, user.account(), .Approved) for user in approvers.nodes]
     for reviewer in reviewers.nodes {
         let .Some(interaction) = reviewer.merge_request_interaction else { continue }
         let state: ReviewState = match interaction.review_state {
@@ -321,12 +318,8 @@ priv fn GitLab.poll_issue(target: Target, deadline: Option<Time>, mut hints: Hin
             continue
         }
         // An issue's resolvable discussions never become threads.
-        let comments: Vec<Comment> = []
-        for note in move notes.nodes {
-            comments.push(GitLab.reply(move note))
-        }
         return Poll {
-            comments,
+            comments: [GitLab.reply(move note) for note in move notes.nodes],
             state: state.target(),
             state_changed_at: if state is .Closed { closed_at } else { .None },
             url: target.url.clone(),

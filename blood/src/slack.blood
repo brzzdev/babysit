@@ -95,10 +95,7 @@ priv fn Slack.call<T: std.Json>(host: str, method: str, parameters: Vec<str>, de
     if (std.sys.Env.var_bytes(TOKEN_VARIABLE) ?? std.bytes.Bytes.new()).is_empty() {
         fail Slack.fatal(.Auth, "$TOKEN_VARIABLE is not set; export a Slack user token (xoxp-) with the channels:history, groups:history, im:history, and mpim:history scopes")
     }
-    let args: Vec<str> = []
-    for flag in CURL_FLAGS {
-        args.push(flag.clone())
-    }
+    let args = [flag.clone() for flag in CURL_FLAGS]
     for parameter in parameters {
         args.push("--data-urlencode")
         args.push(parameter.clone())

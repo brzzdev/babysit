@@ -176,13 +176,7 @@ priv fn parse_rule_term(word: str) -> RuleTerm fails { Invalid } {
     }
     let values = parse_values(word, pair.1)?
     match field {
-        .Actor | .Subject => {
-            let selectors: Vec<Selector> = []
-            for value in values {
-                selectors.push(parse_selector(value)?)
-            }
-            .Accounts { field, selectors }
-        },
+        .Actor | .Subject => .Accounts { field, selectors: [parse_selector(value)? for value in values] },
         .Body => {
             if values.any({ value => value.is_empty() }) {
                 fail Invalid { reason: "a body prefix is empty" }
@@ -274,10 +268,7 @@ pub fn parse_known<T: std.Copy>(values: Vec<str>, known: [(str, T)], field: str)
             }
         }
         if !found {
-            let words: Vec<str> = []
-            for (word, _) in known {
-                words.push(word.clone())
-            }
+            let words = [word.clone() for (word, _) in known]
             fail Invalid { reason: "`$value` is not a valid `$field`: use ${std.text.join(words, ", ")}" }
         }
     }

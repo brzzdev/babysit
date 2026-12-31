@@ -48,13 +48,7 @@ priv fn parse_condition_term(word: str, name: str, given: str) -> ConditionTerm 
         "colour" => .Colour(parse_known(values, COLOURS, name)?),
         "merge" => .Merge(parse_known(values, MERGES, name)?),
         "state" => .State(parse_known(values, TARGET_STATES, name)?),
-        "unresolved_threads" => {
-            let counts: Vec<u64> = []
-            for value in values {
-                counts.push(parse_count(value)?)
-            }
-            .UnresolvedThreads(counts)
-        },
+        "unresolved_threads" => .UnresolvedThreads([parse_count(value)? for value in values]),
         _ => fail Invalid {
             reason: "`$name` is not a field: use absent_ci, colour, merge, state, or unresolved_threads",
         },

@@ -190,12 +190,8 @@ priv fn GitHub.poll_pages(target: Target, deadline: Option<Time>, mut hints: Hin
     let polled_threads: Vec<Thread> = []
     for node in move threads.nodes {
         let GitHub.Thread { comments: first_page, id, is_resolved, line, path, resolved_by } = node
-        let submitted: Vec<Comment> = []
-        for comment in move GitHub.thread_comments(target, head, id, move first_page, deadline, mut hints)? {
-            if !comment.is_draft() {
-                submitted.push(GitHub.comment(move comment))
-            }
-        }
+        let written = GitHub.thread_comments(target, head, id, move first_page, deadline, mut hints)?
+        let submitted = [GitHub.comment(move comment) for comment in move written if !comment.is_draft()]
         // A thread of only draft comments is the viewer's own unsubmitted one.
         if submitted.is_empty() {
             continue
@@ -210,10 +206,6 @@ priv fn GitHub.poll_pages(target: Target, deadline: Option<Time>, mut hints: Hin
             comments: submitted,
         })
     }
-    let polled_comments: Vec<Comment> = []
-    for node in move comments.nodes {
-        polled_comments.push(GitHub.comment(move node))
-    }
     let polled_reviews: Vec<Review> = []
     for node in move reviews.nodes {
         if GitHub.review(move node, dismissals.nodes) is .Some(review) {
@@ -225,7 +217,7 @@ priv fn GitHub.poll_pages(target: Target, deadline: Option<Time>, mut hints: Hin
     let (state_changed_at, state_changed_by) = standing.change()
     Poll {
         ci: GitHub.ci(rollup_state, checks.nodes, suites.nodes, required),
-        comments: polled_comments,
+        comments: [GitHub.comment(move node) for node in move comments.nodes],
         head: .Some(head),
         merge: standing.merge(),
         reviews: polled_reviews,
@@ -250,13 +242,9 @@ priv fn GitHub.poll_issue(target: Target, deadline: Option<Time>, mut hints: Hin
         if !comments.done() {
             continue
         }
-        let polled: Vec<Comment> = []
-        for node in move comments.nodes {
-            polled.push(GitHub.comment(move node))
-        }
         let (at, by) = GitHub.latest_change(state.target(), state_changes.nodes)
         return Poll {
-            comments: polled,
+            comments: [GitHub.comment(move node) for node in move comments.nodes],
             state: state.target(),
             state_changed_at: at,
             state_changed_by: by,

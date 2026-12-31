@@ -114,17 +114,12 @@ pub struct GitLab.MergeabilityCheck {
 }
 
 pub fn GitLab.MergeRequestPage.candidate_ids(page: GitLab.MergeRequestPage) -> Vec<str> {
-    let ids: Vec<str> = []
-    if page.pipelines is .Some(pipelines) {
-        for pipeline in pipelines.nodes {
-            ids.push(pipeline.id.clone())
-        }
-    }
-    ids
+    let .Some(pipelines) = page.pipelines else { return [] }
+    [pipeline.id.clone() for pipeline in pipelines.nodes]
 }
 
 pub fn GitLab.MergeRequestPage.pipeline_id(page: GitLab.MergeRequestPage) -> Option<str> {
-    if page.head_pipeline is .Some(pipeline) { .Some(pipeline.id.clone()) } else { .None }
+    .Some(page.head_pipeline?.id.clone())
 }
 
 /// Whether GitLab cleared the head pipeline on retargeting and hasn't recorded one since.

@@ -51,6 +51,14 @@ int main(int argc, char **argv) {
     fputs("\x1e\n", calls);
     fclose(calls);
 
+    snprintf(path, sizeof path, "%s/%d.code", dir, call);
+    int code = number_in(path);
+    snprintf(path, sizeof path, "%s/%d.orphaned", dir, call);
+    if (access(path, F_OK) == 0) {
+        pid_t child = fork();
+        if (child < 0) return UNAVAILABLE;
+        if (child > 0) return code;
+    }
     snprintf(path, sizeof path, "%s/%d.delay", dir, call);
     int delay = number_in(path);
     if (delay) sleep((unsigned)delay);
@@ -58,6 +66,5 @@ int main(int argc, char **argv) {
     if (!copy(path, stdout)) return MISSING_REPLY;
     snprintf(path, sizeof path, "%s/%d.err", dir, call);
     copy(path, stderr);
-    snprintf(path, sizeof path, "%s/%d.code", dir, call);
-    return number_in(path);
+    return code;
 }

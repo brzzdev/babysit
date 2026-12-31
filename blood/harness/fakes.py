@@ -20,6 +20,8 @@ class Reply:
     code: int = 0
     delay: int = 0
     err: str = ""
+    orphaned: bool = False
+    """Whether a child left running writes it, after the CLI has exited."""
 
 
 @dataclass
@@ -60,6 +62,8 @@ class Fakes:
                 (self.replies / f"{number}.delay").write_text(str(reply.delay))
             if reply.err:
                 (self.replies / f"{number}.err").write_text(reply.err)
+            if reply.orphaned:
+                (self.replies / f"{number}.orphaned").touch()
 
     def rewind(self) -> None:
         """Answers the next call with the first reply again."""

@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from fakes import FIXTURES, Fakes, Reply, fixture, opened, sealed, target_url
@@ -587,6 +587,8 @@ def paced_scenarios() -> Iterator[Scenario]:
     held_back = [Reply(b"HTTP/2.0 429 Slow\r\nRetry-After: 90\r\n\r\n{}", 1), Reply(b"", 1), gitlab, *gitlab_poll, *gitlab_poll, *gitlab_poll]
     yield one("a target held back before another", [*waits, "4s", GITHUB_PR, GITLAB_MR], held_back)
     yield one("a call past the deadline", [*waits, "2s", GITHUB_PR], [resolve, fixture("github/poll", delay=4)])
+    yield one("a reply from a child the CLI left running", [*waits, "8s", "--until", "colour=red", GITHUB_PR], [resolve, replace(red, delay=1, orphaned=True)])
+    yield one("a child left running past the deadline", [*waits, "2s", GITHUB_PR], [resolve, replace(poll, delay=4, orphaned=True)])
     yield one("a locate past the deadline", [*waits, "1s", "#1"], [Reply(b"t", delay=3)], remotes={"origin": "https://code.example.com/o/r"})
 
 
@@ -726,6 +728,8 @@ def main() -> int:
             "checkouts": checkout_scenarios(),
             "checks": check_scenarios(),
         }
+        if unknown := set(given.group) - set(groups):
+            parser.error(f"no such group: {', '.join(sorted(unknown))}; choose from {', '.join(sorted(groups))}")
         local = threading.local()
 
         def compare(scenario: Scenario) -> list[str]:
@@ -738,6 +742,8 @@ def main() -> int:
             for group, scenarios in groups.items()
             if not given.group or group in given.group
         }
+        if not any(chosen.values()):
+            parser.error(f"no scenario's name contains {given.k!r}")
         failed = 0
         with ThreadPoolExecutor(WORKERS) as pool:
             compared = {

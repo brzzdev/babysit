@@ -199,14 +199,12 @@ priv fn Reader.take_long(mut r: Reader, word: str) -> Option<str> fails { UsageE
     .None
 }
 
+priv fn Reader.flags(r: Reader) -> Vec<Flag> {
+    if r.forgetting { FORGET_FLAGS.to_vec() } else { RUN_FLAGS.to_vec() }
+}
+
 priv fn Reader.flag_named(r: Reader, name: str) -> Option<Flag> {
-    let flags: [Flag] = if r.forgetting { FORGET_FLAGS } else { RUN_FLAGS }
-    for flag in flags {
-        if flag.long() == name {
-            return .Some(flag)
-        }
-    }
-    .None
+    r.flags().find { flag => flag.long() == name }
 }
 
 priv fn Reader.text_of(r: Reader, flag: Flag) -> str {
@@ -341,10 +339,9 @@ priv fn Reader.usage_with(r: Reader, flag: Flag) -> str {
 
 /// The known flag nearest `name`, a later one winning a tie.
 priv fn Reader.similar_flag(r: Reader, name: str) -> Option<Flag> {
-    let flags: [Flag] = if r.forgetting { FORGET_FLAGS } else { RUN_FLAGS }
     let nearest: Option<Flag> = .None
     let best = SIMILAR_ABOVE
-    for flag in flags {
+    for flag in r.flags() {
         let similarity = jaro(name, flag.long())
         if similarity > SIMILAR_ABOVE && similarity >= best {
             best = similarity
@@ -363,10 +360,7 @@ priv fn jaro(a: str, b: str) -> f64 {
     }
     let half = std.num.max(left.len(), right.len()) / 2
     let reach = if half > 0 { half - 1 } else { 0 }
-    let taken: Vec<bool> = []
-    for _ in right {
-        taken.push(false)
-    }
+    let taken = [false for _ in right]
     let matched: Vec<std.text.Char> = []
     for i in 0..left.len() {
         let from = if i > reach { i - reach } else { 0 }

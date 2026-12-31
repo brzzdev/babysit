@@ -113,10 +113,7 @@ pub fn SnapshotFile.read(path: str) -> SnapshotFile needs { std.sys.Fs } fails {
         fail foreign(path, "version ${contents.version} is not supported")
     }
     let ContentsJson { version: _, targets } = contents
-    for entry in move targets.into_entries() {
-        let (key, json) = entry
-        file.entries.push(KeyedEntry { key, entry: entry_from(path, move json)? })
-    }
+    file.entries = [KeyedEntry { key, entry: entry_from(path, move json)? } for (key, json) in move targets.into_entries()]
     file.entries.sort_by { a, b => a.key.cmp(b.key) }
     file
 }
