@@ -1,0 +1,360 @@
+namespace babysit
+
+const COLOUR_WORDS: [str; 3] = ["amber", "green", "red"]
+const COLOURS: [Colour; 3] = [.Amber, .Green, .Red]
+const REVIEW_STATE_WORDS: [str; 3] = ["approved", "changes_requested", "commented"]
+const REVIEW_STATES: [ReviewState; 3] = [.Approved, .ChangesRequested, .Commented]
+
+priv struct Kind {
+    name: str
+    fields: Vec<Field>
+}
+
+/// A caller's condition on events: the kinds its pattern covers, then terms that must all hold.
+pub struct Rule {
+    priv kinds: Vec<Kind>
+    priv terms: Vec<RuleTerm>
+}
+
+@derive(Copy, Eq)
+priv enum Field {
+    Actor
+    Body
+    Colour
+    State
+    Subject
+}
+
+/// One `field=value[,value…]` term, holding when the event's field matches any value.
+priv enum RuleTerm {
+    Accounts { field: Field, selectors: Vec<Selector> }
+    BodyPrefixes(Vec<str>)
+    Colours(Vec<Colour>)
+    States(Vec<ReviewState>)
+}
+
+@derive(Eq)
+priv enum Selector {
+    Bot
+    Human
+    Login(str)
+    Me
+}
+
+/// Every event kind with the fields a rule can test on it.
+priv fn every_kind() -> Vec<Kind> {
+    [
+        Kind { name: "ci.absent", fields: [] },
+        Kind { name: "ci.finished", fields: [.Colour] },
+        Kind { name: "ci.settled", fields: [.Colour] },
+        Kind { name: "comment.created", fields: [.Actor, .Body] },
+        Kind { name: "comment.edited", fields: [.Actor, .Body] },
+        Kind { name: "head.pushed", fields: [] },
+        Kind { name: "merge.behind", fields: [] },
+        Kind { name: "merge.conflicted", fields: [] },
+        Kind { name: "review.submitted", fields: [.Actor, .Body, .State] },
+        Kind { name: "review.withdrawn", fields: [.Actor, .Subject] },
+        Kind { name: "state.closed", fields: [.Actor] },
+        Kind { name: "state.merged", fields: [.Actor] },
+        Kind { name: "state.reopened", fields: [.Actor] },
+        Kind { name: "thread.opened", fields: [.Actor, .Body] },
+        Kind { name: "thread.replied", fields: [.Actor, .Body] },
+        Kind { name: "thread.resolved", fields: [.Actor] },
+        Kind { name: "thread.unresolved", fields: [] },
+    ]
+}
+
+pub fn Rule.parse(given: str) -> Rule fails { Invalid } {
+    let words = split_words(given)?
+    let pattern: Option<str> = .None
+    if words.len() > 0 && !words[0].contains("=") {
+        pattern = .Some(words[0].clone())
+        if words[0].contains("\"") {
+            fail outside_a_value(words[0])
+        }
+    }
+    let kinds = kinds_covered(pattern)?
+    let terms: Vec<RuleTerm> = []
+    let first_term: u64 = if pattern.is_some() { 1 } else { 0 }
+    for i in first_term..words.len() {
+        let term = parse_rule_term(words[i])?
+        let field = term.field()
+        if terms.any({ seen => seen.field() == field }) {
+            fail Invalid { reason: "`${field.name()}` appears twice in one rule" }
+        }
+        if pattern is .Some(pattern) && !kinds.any({ kind => kind.fields.contains(field) }) {
+            fail Invalid { reason: "no `$pattern` event carries `${field.name()}`" }
+        }
+        terms.push(term)
+    }
+    if pattern.is_none() && terms.is_empty() {
+        fail Invalid { reason: "a rule needs a kind pattern or a `field=value` term" }
+    }
+    Rule { kinds, terms }
+}
+
+/// The kinds an exact or `noun.*` pattern covers; every kind when there is no pattern.
+priv fn kinds_covered(given: Option<str>) -> Vec<Kind> fails { Invalid } {
+    let kinds = every_kind()
+    let .Some(pattern) = given else { return kinds }
+    let noun = without_suffix(pattern, ".*")
+    kinds.retain { kind =>
+        match noun {
+            .Some(noun) => match cut(kind.name, ".") {
+                .Some(parts) => parts.0 == noun,
+                .None => false,
+            },
+            .None => kind.name == pattern,
+        }
+    }
+    if kinds.is_empty() {
+        fail Invalid { reason: "`$pattern` is not an event kind or a `field=value` term" }
+    }
+    kinds
+}
+
+/// The whitespace-separated words of a rule or condition, a double-quoted run staying whole.
+pub fn split_words(given: str) -> Vec<str> fails { Invalid } {
+    let words: Vec<str> = []
+    let start: Option<u64> = .None
+    let quoted = false
+    let escaped = false
+    let at: u64 = 0
+    while at < given.len() {
+        let decoded = std.text.decode_char(given, at)
+        let char: u32 = decoded.c
+        if escaped {
+            escaped = false
+        } else if quoted {
+            escaped = char == '\\'
+            quoted = char != '"'
+        } else if is_whitespace(char) {
+            if start is .Some(from) {
+                words.push(given[from..at].clone())
+            }
+            start = .None
+        } else {
+            if start.is_none() {
+                start = .Some(at)
+            }
+            quoted = char == '"'
+        }
+        at += decoded.len
+    }
+    if quoted {
+        fail Invalid { reason: "`$given` has an unterminated quote" }
+    }
+    if start is .Some(from) {
+        words.push(given[from..].clone())
+    }
+    words
+}
+
+priv fn parse_rule_term(word: str) -> RuleTerm fails { Invalid } {
+    let pair = cut(word, "=") ?? (word.clone(), "")
+    if pair.0.contains("\"") {
+        fail outside_a_value(word)
+    }
+    if !word.contains("=") {
+        fail Invalid { reason: "`$word` is not a `field=value` term; a kind pattern comes first" }
+    }
+    let prefixed = without_suffix(pair.0, "^")
+    let is_prefix = prefixed.is_some()
+    let name = prefixed ?? pair.0.clone()
+    let field: Field = match name {
+        "actor" => .Actor,
+        "body" => .Body,
+        "colour" => .Colour,
+        "state" => .State,
+        "subject" => .Subject,
+        _ => fail Invalid { reason: "`$name` is not a field: use actor, body, colour, state, or subject" },
+    }
+    if field != .Body && is_prefix {
+        fail Invalid { reason: "`$name` takes `=`; only `body` takes `^=`" }
+    }
+    if field == .Body && !is_prefix {
+        fail Invalid { reason: "`body` takes `^=`, a prefix, not `=`" }
+    }
+    let values = parse_values(word, pair.1)?
+    match field {
+        .Actor | .Subject => {
+            let selectors: Vec<Selector> = []
+            for value in values {
+                selectors.push(parse_selector(value)?)
+            }
+            .Accounts { field, selectors }
+        },
+        .Body => {
+            if values.any({ value => value.is_empty() }) {
+                fail Invalid { reason: "a body prefix is empty" }
+            }
+            .BodyPrefixes(values)
+        },
+        .Colour => .Colours(parse_known(values, COLOUR_WORDS, COLOURS, "colour")?),
+        .State => .States(parse_known(values, REVIEW_STATE_WORDS, REVIEW_STATES, "state")?),
+    }
+}
+
+/// A term's comma-separated values, each bare or double-quoted with `\"` and `\\` as escapes.
+pub fn parse_values(word: str, given: str) -> Vec<str> fails { Invalid } {
+    let values: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        if at < given.len() && given.byte(at) == '"' {
+            let value = ""
+            at = unquote(given, at + 1, mut value)
+            values.push(value)
+        } else {
+            let end = given.find_from(",", at) catch { NotFound { .. } => given.len() }
+            let value = given[at..end].clone()
+            if value.contains("\"") {
+                fail outside_a_value(word)
+            }
+            values.push(value)
+            at = end
+        }
+        if at == given.len() {
+            return values
+        }
+        if given.byte(at) != ',' {
+            fail outside_a_value(word)
+        }
+        at += 1
+    }
+}
+
+/// Reads the quoted value whose text starts at `from`, returning where what follows its closing
+/// quote starts, which `split_words` ensures there is.
+priv fn unquote(given: str, from: u64, mut value: str) -> u64 {
+    let at = from
+    let copied = from
+    while at < given.len() && given.byte(at) != '"' {
+        let escapes = given.byte(at) == '\\' && at + 1 < given.len()
+        if escapes && (given.byte(at + 1) == '"' || given.byte(at + 1) == '\\') {
+            value.push(given[copied..at])
+            copied = at + 1
+            at += 1
+        }
+        at += 1
+    }
+    value.push(given[copied..at])
+    std.num.min(at + 1, given.len())
+}
+
+pub fn outside_a_value(word: str) -> Invalid {
+    Invalid { reason: "`$word` has a quote outside a value; quote a whole value after `=`" }
+}
+
+priv fn parse_selector(value: str) -> Selector fails { Invalid } {
+    match value {
+        "" => fail Invalid { reason: "an account value is empty" },
+        "@bot" => .Bot,
+        "@human" => .Human,
+        "@me" => .Me,
+        _ => {
+            if value.starts_with("@") {
+                fail Invalid { reason: "`$value` is not a selector: use @bot, @human, or @me" }
+            }
+            if value.contains("=") {
+                fail Invalid { reason: "`$value` is not a login" }
+            }
+            .Login(value.clone())
+        },
+    }
+}
+
+/// What each of `values` means, `meanings` pairing with the `words` a caller may write.
+pub fn parse_known<T: std.Copy>(values: Vec<str>, words: [str], meanings: [T], field: str) -> Vec<T> fails { Invalid } {
+    let meant: Vec<T> = []
+    for value in values {
+        let found = false
+        for i in 0..words.len() {
+            if words[i] == value {
+                meant.push(meanings[i])
+                found = true
+            }
+        }
+        if !found {
+            fail Invalid { reason: "`$value` is not a valid `$field`: use ${std.text.join(words.to_vec(), ", ")}" }
+        }
+    }
+    meant
+}
+
+/// What wakes a run with no `on` rule.
+@derive(Copy, Eq)
+pub enum Unruled {
+    Every
+    Nothing
+}
+
+/// Whether `event` wakes the run: it matches at least one `on` rule, or there are none and
+/// `unruled` is `Every`, and no `ignore` rule. `me` is the viewer's account id on the event's
+/// forge.
+pub fn wakes(on: Vec<Rule>, ignore: Vec<Rule>, unruled: Unruled, event: Event, me: Option<str>) -> bool {
+    let woken = if on.is_empty() { unruled == .Every } else { on.any { rule => rule.matches(event, me) } }
+    woken && !ignore.any { rule => rule.matches(event, me) }
+}
+
+/// Whether the rule names `@me`.
+pub fn Rule.names_me(r: Rule) -> bool {
+    for term in r.terms {
+        if term is .Accounts { selectors, .. } && selectors.contains(.Me) { return true }
+    }
+    false
+}
+
+priv fn Rule.matches(r: Rule, event: Event, me: Option<str>) -> bool {
+    let name = event.detail.kind()
+    r.kinds.any { kind => kind.name == name } && r.terms.all { term => term.matches(event, me) }
+}
+
+priv fn Field.name(f: Field) -> str {
+    match f {
+        .Actor => "actor",
+        .Body => "body",
+        .Colour => "colour",
+        .State => "state",
+        .Subject => "subject",
+    }
+}
+
+priv fn RuleTerm.field(t: RuleTerm) -> Field {
+    match t {
+        .Accounts { field, .. } => field,
+        .BodyPrefixes(_) => .Body,
+        .Colours(_) => .Colour,
+        .States(_) => .State,
+    }
+}
+
+priv fn RuleTerm.matches(t: RuleTerm, event: Event, me: Option<str>) -> bool {
+    match t {
+        .Accounts { field, selectors } => {
+            let account = if field == .Actor { event.actor.clone() } else { event.subject.clone() }
+            let .Some(account) = account else { return false }
+            selectors.any { selector => selector.matches(account, me) }
+        },
+        .BodyPrefixes(prefixes) => {
+            let .Some(body) = event.detail.body() else { return false }
+            prefixes.any { prefix => body.starts_with(prefix) }
+        },
+        .Colours(colours) => match event.detail {
+            .CiFinished(report) | .CiSettled(report) => colours.contains(report.colour),
+            _ => false,
+        },
+        .States(states) => match event.detail {
+            .ReviewSubmitted { state, .. } => states.contains(state),
+            _ => false,
+        },
+    }
+}
+
+priv fn Selector.matches(s: Selector, account: Account, me: Option<str>) -> bool {
+    match s {
+        .Bot => account.bot == .Some(true),
+        .Human => account.bot == .Some(false),
+        .Login(login) => std.text.eq_ignore_ascii_case(account.login, login),
+        .Me => me.is_some() && account.id == me,
+    }
+}

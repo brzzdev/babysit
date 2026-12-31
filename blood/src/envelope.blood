@@ -1,0 +1,293 @@
+namespace babysit
+
+const BRIEF_BODY_CHARS: u64 = 200
+pub const EXIT_ERROR: u8 = 1
+const EXIT_MET: u8 = 0
+const EXIT_TIMED_OUT: u8 = 3
+const EXIT_WOKE: u8 = 0
+const HTML_COMMENT_CLOSE: str = "-->"
+const HTML_COMMENT_OPEN: str = "<!--"
+
+/// What a run prints on stdout once it ends past validation.
+pub struct Envelope {
+    pub outcome: Outcome
+    pub events: Vec<SeenEvent> = []
+    pub targets: Vec<Summary> = []
+    pub error: Option<RunError> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome {
+    Error
+    Met
+    TimedOut
+    Woke
+}
+
+pub struct SeenEvent {
+    pub seen: Event
+    pub target: str
+    pub observed_at: str
+    pub truncated: bool
+}
+
+pub struct Summary {
+    pub target: str
+    pub state: TargetState
+    /// `.None` for an issue.
+    pub ci: Option<CiSummary>
+    /// `.None` for anything but a pull or merge request.
+    pub change: Option<ChangeSummary>
+}
+
+pub struct CiSummary {
+    pub head: Option<str>
+    pub colour: Option<Colour>
+}
+
+@derive(Copy)
+pub struct ChangeSummary {
+    pub absent_ci: bool
+    pub merge: Option<Merge>
+    pub unresolved_threads: u64
+}
+
+@derive(std.Json)
+pub struct RunError {
+    pub kind: ErrorKind
+    pub forge: Option<Forge>
+    /// The target's URL, or the name as given before it resolved.
+    pub target: Option<str>
+    pub message: str
+}
+
+pub fn Envelope.failed(move error: RunError) -> Envelope {
+    Envelope { outcome: .Error, error: .Some(error) }
+}
+
+/// The envelope a failed call ends a run with, `target` being the name its error reports.
+pub fn Envelope.from_failure(failure: Failure, target: str) -> Envelope {
+    let error = RunError { kind: .PollFailed, forge: .None, target: .Some(target.clone()), message: "rate limited" }
+    match failure {
+        .Fatal { forge, kind, message } => {
+            error.forge = .Some(forge)
+            error.kind = kind
+            error.message = message.clone()
+        },
+        .RateLimited { forge, .. } => { error.forge = .Some(forge) },
+        .TimedOut => return Envelope { outcome: .TimedOut },
+        .Transient { forge, message, .. } => {
+            error.forge = .Some(forge)
+            error.message = message.clone()
+        },
+    }
+    Envelope.failed(move error)
+}
+
+pub fn Envelope.exit_code(e: Envelope) -> u8 {
+    match e.outcome {
+        .Error => EXIT_ERROR,
+        .Met => EXIT_MET,
+        .TimedOut => EXIT_TIMED_OUT,
+        .Woke => EXIT_WOKE,
+    }
+}
+
+pub fn Envelope.to_json(e: Envelope) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("outcome", e.outcome)
+    w.key("events")
+    w.begin_array()
+    for event in e.events {
+        write_event(mut w, event)
+    }
+    w.end_array()
+    w.key("targets")
+    w.begin_array()
+    for summary in e.targets {
+        write_summary(mut w, summary)
+    }
+    w.end_array()
+    w.field("error", e.error)
+    w.end_object()
+    pretty(w.finish())
+}
+
+/// `json` indented by two spaces, with a closing newline.
+pub fn pretty(json: str) -> str {
+    let text = std.bytes.Bytes.with_capacity(json.len() * 2)
+    let options = std.json.PrettyOptions { max_output: std.u64.MAX }
+    std.json.format_pretty_into(json, options, mut text) catch {
+        std.json.Bad { .. } => { text.push_str(json) },
+    }
+    text.push_byte('\n')
+    std.text.from_utf8_lossy(text)
+}
+
+priv fn write_event(mut w: std.json.Writer, event: SeenEvent) {
+    w.begin_object()
+    w.field_str("kind", event.seen.detail.kind())
+    write_detail(mut w, event.seen.detail)
+    w.field_str("url", event.seen.url)
+    w.field_opt("at", event.seen.at)
+    w.field_opt("actor", event.seen.actor)
+    w.field_opt("subject", event.seen.subject)
+    w.field_str("target", event.target)
+    w.field_str("observed_at", event.observed_at)
+    if event.truncated {
+        w.field_bool("truncated", true)
+    }
+    w.end_object()
+}
+
+priv fn write_detail(mut w: std.json.Writer, detail: Detail) {
+    match detail {
+        .CiAbsent { head_sha, minutes } => {
+            w.field_str("head_sha", head_sha)
+            w.field_u64("minutes", minutes)
+        },
+        .CiFinished(report) | .CiSettled(report) => {
+            w.field("colour", report.colour)
+            w.field_str("head_sha", report.head_sha)
+            w.field("checks", report.checks)
+            w.field("warnings", report.warnings)
+        },
+        .CommentCreated { comment_id, body, reply_to } => {
+            w.field_str("comment_id", comment_id)
+            w.field_str("body", body)
+            w.field_opt("reply_to", reply_to)
+        },
+        .CommentEdited { comment_id, body, thread_id, reply_to } => {
+            w.field_str("comment_id", comment_id)
+            w.field_str("body", body)
+            w.field_opt("thread_id", thread_id)
+            w.field_opt("reply_to", reply_to)
+        },
+        .HeadPushed { old_sha, new_sha } => {
+            w.field_str("old_sha", old_sha)
+            w.field_str("new_sha", new_sha)
+        },
+        .MergeBehind | .MergeConflicted | .StateClosed | .StateMerged | .StateReopened => {},
+        .ReviewSubmitted { review_id, state, body } => {
+            w.field_opt("review_id", review_id)
+            w.field("state", state)
+            w.field_str("body", body)
+        },
+        .ReviewWithdrawn { review_id } => w.field_opt("review_id", review_id),
+        .ThreadOpened { thread_id, comment_id, reply_to, body, position, review_id } => {
+            w.field_str("thread_id", thread_id)
+            w.field_str("comment_id", comment_id)
+            w.field_str("reply_to", reply_to)
+            w.field_str("body", body)
+            write_position(mut w, position)
+            w.field_opt("review_id", review_id)
+        },
+        .ThreadReplied { thread_id, comment_id, reply_to, body, review_id } => {
+            w.field_str("thread_id", thread_id)
+            w.field_str("comment_id", comment_id)
+            w.field_str("reply_to", reply_to)
+            w.field_str("body", body)
+            w.field_opt("review_id", review_id)
+        },
+        .ThreadResolved { thread_id, reply_to } | .ThreadUnresolved { thread_id, reply_to } => {
+            w.field_str("thread_id", thread_id)
+            w.field_str("reply_to", reply_to)
+        },
+    }
+}
+
+/// A position's own fields, a `line` of `null` standing apart from no position at all.
+pub fn write_position(mut w: std.json.Writer, position: Option<Position>) {
+    if position is .Some(at) {
+        w.field("line", at.line)
+        w.field_str("path", at.path)
+    }
+}
+
+priv fn write_summary(mut w: std.json.Writer, summary: Summary) {
+    w.begin_object()
+    w.field_str("target", summary.target)
+    w.field("state", summary.state)
+    if summary.ci is .Some(ci) {
+        w.field("head", ci.head)
+        w.field("colour", ci.colour)
+    }
+    if summary.change is .Some(change) {
+        w.field_bool("absent_ci", change.absent_ci)
+        w.field("merge", change.merge)
+        w.field_u64("unresolved_threads", change.unresolved_threads)
+    }
+    w.end_object()
+}
+
+/// `body` cut short, and whether an HTML comment or the cut hid any of its text.
+pub fn shortened(body: str) -> (str, bool) {
+    let visible = ""
+    let at: u64 = 0
+    let hid_comment = false
+    while (try body.find_from(HTML_COMMENT_OPEN, at)).ok() is .Some(open) {
+        hid_comment = true
+        visible.push(body[at..open])
+        let inside = open + HTML_COMMENT_OPEN.len()
+        at = match (try body.find_from(HTML_COMMENT_CLOSE, inside)).ok() {
+            .Some(close) => close + HTML_COMMENT_CLOSE.len(),
+            .None => body.len(),
+        }
+    }
+    visible.push(body[at..])
+    let text = collapsed(visible)
+    if text.char_count() <= BRIEF_BODY_CHARS {
+        return (text, hid_comment)
+    }
+    let end: u64 = 0
+    for _ in 0..BRIEF_BODY_CHARS - 1 {
+        end += std.text.decode_char(text, end).len
+    }
+    ("${text[0..end]}…", true)
+}
+
+/// `text`'s words, each apart by one space.
+priv fn collapsed(text: str) -> str {
+    let words = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    let word_from: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if is_whitespace(decoded.c) {
+            push_word(mut words, text[word_from..at])
+            word_from = at + decoded.len
+        }
+        at += decoded.len
+    }
+    push_word(mut words, text[word_from..])
+    words
+}
+
+priv fn push_word(mut words: str, word: str) {
+    if word.is_empty() {
+        return
+    }
+    if !words.is_empty() {
+        words.push(" ")
+    }
+    words.push(word)
+}
+
+pub fn Summary.new(target: Target, snapshot: Snapshot) -> Summary {
+    let ci: Option<CiSummary> = .None
+    if target.kind.has_ci() {
+        ci = .Some(CiSummary { head: snapshot.poll.head.clone(), colour: snapshot.reported.colour })
+    }
+    let change: Option<ChangeSummary> = .None
+    if target.kind == .ChangeRequest {
+        let open = snapshot.poll.state == .Open
+        change = .Some(ChangeSummary {
+            absent_ci: open && snapshot.poll.ci.is_none() && snapshot.reported.absence == .Some(.Reported),
+            merge: if open && snapshot.reported.merge_head == snapshot.poll.head { snapshot.reported.merge } else { .None },
+            unresolved_threads: snapshot.poll.threads.count { thread => !thread.resolved },
+        })
+    }
+    Summary { target: target.url.clone(), state: snapshot.poll.state, ci, change }
+}

@@ -1,0 +1,100 @@
+namespace babysit
+
+pub const CALL_LIMIT_SECONDS: i64 = 60
+pub const EXIT_NOT_FOUND: i32 = 127
+/// Variables that make gh colour, or page, output it writes to a pipe.
+const TERMINAL_FORCING: [str; 2] = ["CLICOLOR_FORCE", "GH_FORCE_TTY"]
+
+/// What running an external command needs of the machine.
+pub layer Commands = { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess }
+
+pub struct CommandOutput {
+    /// `.None` for a command a signal ended.
+    pub code: Option<i32>
+    pub stderr: str
+    pub stdout: str
+}
+
+@derive(Copy)
+pub enum CommandError {
+    /// The command ran for the call limit.
+    CallLimit
+    /// The run's deadline passed.
+    Deadline
+    Io(std.sys.IoKind)
+}
+
+/// Runs an external command to completion, killing it at the run's wall-clock `deadline` or once
+/// it has run for the call limit, whichever comes first.
+pub fn run_command(program: str, args: Vec<str>, deadline: Option<Time>) -> CommandOutput needs { Commands } fails { CommandError } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.env = unforced_environment()
+    command.timeout_ns = match deadline {
+        // A budget of 0 would mean none at all.
+        .Some(end) => std.num.max(Time.now().nanos_until(end, CALL_LIMIT_SECONDS), 1),
+        .None => Time.from_unix(0).nanos_until(Time.from_unix(CALL_LIMIT_SECONDS.to_u64()), CALL_LIMIT_SECONDS),
+    }
+    collect(command) catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => {
+            if deadline is .Some(end) && Time.now() >= end {
+                fail .Deadline
+            }
+            fail .CallLimit
+        },
+        std.sys.IoError { kind, .. } => fail .Io(kind),
+    }
+}
+
+/// Reads both pipes to their ends before the exit, since a grandchild can hold them past it.
+priv fn collect(command: std.sys.Command) -> CommandOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(command, options)?
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    drain(mut child, mut stdout, mut stderr) catch {
+        error => {
+            std.sys.IoChild.abort(move child)
+            fail error
+        },
+    }
+    let ended = std.sys.IoChild.close(move child)?
+    let code: Option<i32> = match ended.status {
+        .Code(code) => .Some(code.to_i32()),
+        _ => .None,
+    }
+    CommandOutput {
+        code,
+        stderr: std.text.from_utf8_lossy(stderr),
+        stdout: std.text.from_utf8_lossy(stdout),
+    }
+}
+
+priv fn drain(mut child: std.sys.IoChild, mut stdout: std.bytes.Bytes, mut stderr: std.bytes.Bytes) fails { std.sys.IoError } {
+    while child.read_stdout_some(mut stdout)? > 0 {}
+    while child.read_stderr_some(mut stderr)? > 0 {}
+}
+
+/// This process's environment without `TERMINAL_FORCING`, or `.None` to hand it down whole.
+priv fn unforced_environment() -> Option<Vec<str>> needs { std.sys.Env } {
+    let forced = false
+    for name in TERMINAL_FORCING {
+        forced = forced || std.sys.Env.var(name).is_some()
+    }
+    if !forced {
+        return .None
+    }
+    let entries: Vec<str> = []
+    for entry in std.sys.Env.vars() {
+        if entry.0 != TERMINAL_FORCING[0] && entry.0 != TERMINAL_FORCING[1] {
+            entries.push("${entry.0}=${entry.1}")
+        }
+    }
+    .Some(entries)
+}

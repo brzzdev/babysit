@@ -1,0 +1,417 @@
+namespace babysit
+
+const EXIT_USAGE: u8 = 2
+/// The least Jaro similarity at which a flag is suggested for an unknown one.
+const SIMILAR_ABOVE: f64 = 0.7
+const FORGET_USAGE: str = "babysit forget --snapshot <PATH>"
+const RUN_USAGE: str = "babysit [OPTIONS] --snapshot <PATH> <TARGET>...\n       babysit <COMMAND>"
+const VERSION_LINE: str = "babysit 0.7.0\n"
+
+pub enum Command {
+    Forget { snapshot: str }
+    /// Text to print, asked for by `--help` or `--version`.
+    Show(str)
+    Watch(Args)
+}
+
+pub struct Args {
+    pub brief: bool = false
+    pub ignore: Vec<Rule> = []
+    /// In seconds.
+    pub interval: u64 = 30
+    pub on: Vec<Rule> = []
+    pub out: Option<str> = .None
+    pub snapshot: str = ""
+    pub targets: Vec<Name> = []
+    /// In seconds.
+    pub timeout: Option<u64> = .None
+    pub until: Vec<Condition> = []
+}
+
+/// In the order the help lists them.
+@derive(Copy, Eq)
+priv enum Flag {
+    On
+    Ignore
+    Until
+    Snapshot
+    Out
+    Interval
+    Timeout
+    Brief
+    Help
+    Version
+}
+
+const FORGET_FLAGS: [Flag; 2] = [.Snapshot, .Help]
+const RUN_FLAGS: [Flag; 10] = [.On, .Ignore, .Until, .Snapshot, .Out, .Interval, .Timeout, .Brief, .Help, .Version]
+
+priv fn Flag.long(f: Flag) -> str {
+    match f {
+        .Brief => "brief",
+        .Help => "help",
+        .Ignore => "ignore",
+        .Interval => "interval",
+        .On => "on",
+        .Out => "out",
+        .Snapshot => "snapshot",
+        .Timeout => "timeout",
+        .Until => "until",
+        .Version => "version",
+    }
+}
+
+/// The name of the flag's value, or nothing where it takes none.
+priv fn Flag.value_name(f: Flag) -> str {
+    match f {
+        .Brief | .Help | .Version => "",
+        .Ignore | .On => "RULE",
+        .Interval | .Timeout => "DURATION",
+        .Out => "FILE",
+        .Snapshot => "PATH",
+        .Until => "CONDITION",
+    }
+}
+
+/// The flag as usage text shows it.
+priv fn Flag.shown(f: Flag) -> str {
+    let value_name = f.value_name()
+    if value_name.is_empty() { "--${f.long()}" } else { "--${f.long()} <$value_name>" }
+}
+
+/// The arguments read so far, left to right.
+priv struct Reader {
+    args: Args = Args {}
+    /// Whether these are `forget`'s arguments.
+    forgetting: bool
+    /// What was given last, its values unread until something else follows.
+    pending: PendingArg = .Nothing
+    /// The flags given, in order.
+    used: Vec<Flag> = []
+}
+
+priv enum PendingArg {
+    Nothing
+    /// A flag that takes a value, and the value once given.
+    Value(Flag, Option<str>)
+    Targets(Vec<str>)
+}
+
+/// Prints a usage error as the exit code asks.
+pub fn report_usage(error: UsageError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${error.message}\n\nFor more information, try '--help'.")
+    EXIT_USAGE
+}
+
+/// The usage error `message`, ending with the usage of the command `forgetting` picks.
+pub fn with_usage(message: str, forgetting: bool) -> UsageError {
+    UsageError { message: "$message\n\nUsage: ${if forgetting { FORGET_USAGE } else { RUN_USAGE }}" }
+}
+
+pub fn Command.parse(given: Vec<str>) -> Command fails { UsageError } {
+    let forgetting = !given.is_empty() && given[0] == "forget"
+    let reader = Reader { forgetting }
+    let only_targets = false
+    let at: u64 = if forgetting { 1 } else { 0 }
+    while at < given.len() {
+        let word = given[at].clone()
+        at += 1
+        if only_targets || word == "-" || !word.starts_with("-") {
+            let awaited = !only_targets && reader.pending is .Value(_, .None)
+            reader.take_word(word, awaited)?
+        } else if word == "--" {
+            only_targets = true
+        } else if word.starts_with("--") {
+            if reader.take_long(word[2..].clone())? is .Some(text) { return .Show(text) }
+        } else {
+            return .Show(reader.short_text(word)?)
+        }
+    }
+    reader.flush()?
+    reader.check_required()?
+    if forgetting {
+        return .Forget { snapshot: reader.args.snapshot.clone() }
+    }
+    .Watch(reader.args.clone())
+}
+
+/// A word that isn't a flag: the value the last flag awaits, or a target.
+priv fn Reader.take_word(mut r: Reader, word: str, awaited: bool) fails { UsageError } {
+    if awaited && r.pending is .Value(flag, _) {
+        r.pending = .Value(flag, .Some(word.clone()))
+        return
+    }
+    if r.pending is .Targets(targets) {
+        let more = targets.clone()
+        more.push(word.clone())
+        r.pending = .Targets(more)
+        return
+    }
+    r.flush()?
+    if r.forgetting {
+        fail with_usage("unexpected argument '$word' found", true)
+    }
+    r.pending = .Targets([word.clone()])
+}
+
+/// The text a short flag asks for, the only thing one does.
+priv fn Reader.short_text(mut r: Reader, word: str) -> str fails { UsageError } {
+    let first = std.text.decode_char(word, 1)
+    let short = word[1..1 + first.len].clone()
+    if short == "h" || short == "V" && !r.forgetting {
+        r.flush()?
+        return r.text_of(if short == "h" { .Help } else { .Version })
+    }
+    fail r.unexpected("-$short", .None)
+}
+
+/// Reads `--<word>`, returning the text it asks for.
+priv fn Reader.take_long(mut r: Reader, word: str) -> Option<str> fails { UsageError } {
+    let name = word.clone()
+    let value: Option<str> = .None
+    if cut(word, "=") is .Some(parts) {
+        name = parts.0.clone()
+        value = .Some(parts.1.clone())
+    }
+    let .Some(flag) = r.flag_named(name) else {
+        fail r.unexpected("--$name", r.similar_flag(name))
+    }
+    r.flush()?
+    if flag.value_name().is_empty() {
+        if value is .Some(value) {
+            fail r.misused("unexpected value '$value' for '--$name' found; no more were expected", flag)
+        }
+        if flag != .Brief {
+            return .Some(r.text_of(flag))
+        }
+        r.record(flag)?
+        r.args.brief = true
+        return .None
+    }
+    let settled = value.is_some()
+    r.pending = .Value(flag, value)
+    if settled {
+        r.flush()?
+    }
+    .None
+}
+
+priv fn Reader.flag_named(r: Reader, name: str) -> Option<Flag> {
+    let flags: [Flag] = if r.forgetting { FORGET_FLAGS } else { RUN_FLAGS }
+    for flag in flags {
+        if flag.long() == name {
+            return .Some(flag)
+        }
+    }
+    .None
+}
+
+priv fn Reader.text_of(r: Reader, flag: Flag) -> str {
+    if flag == .Version {
+        return VERSION_LINE.clone()
+    }
+    if r.forgetting { FORGET_HELP.clone() } else { HELP.clone() }
+}
+
+/// Notes `flag` as given, failing a repeat of one that takes a single value.
+priv fn Reader.record(mut r: Reader, flag: Flag) fails { UsageError } {
+    let repeatable = flag == .Ignore || flag == .On || flag == .Until
+    if !r.used.contains(flag) {
+        r.used.push(flag)
+    } else if !repeatable {
+        fail with_usage("the argument '${flag.shown()}' cannot be used multiple times", r.forgetting)
+    }
+}
+
+/// Reads what was given last, now that nothing more can follow it.
+priv fn Reader.flush(mut r: Reader) fails { UsageError } {
+    let pending = r.pending.clone()
+    r.pending = .Nothing
+    match pending {
+        .Nothing => {},
+        .Targets(targets) => {
+            for given in targets {
+                r.args.targets.push(Name.parse(given) catch {
+                    Invalid { reason } => fail invalid(given, "<TARGET>...", reason),
+                })
+            }
+        },
+        .Value(flag, value) => {
+            let is_path = flag == .Out || flag == .Snapshot
+            let .Some(value) = value else { fail valueless(flag) }
+            r.record(flag)?
+            if is_path && value.is_empty() {
+                fail valueless(flag)
+            }
+            r.set(flag, value) catch {
+                Invalid { reason } => fail invalid(value, flag.shown(), reason),
+            }
+        },
+    }
+}
+
+priv fn Reader.set(mut r: Reader, flag: Flag, value: str) fails { Invalid } {
+    match flag {
+        .Brief | .Help | .Version => {},
+        .Ignore => r.args.ignore.push(Rule.parse(value)?),
+        .Interval => {
+            r.args.interval = parse_seconds(value)?
+            if r.args.interval == 0 {
+                fail Invalid { reason: "the interval must be longer than zero" }
+            }
+        },
+        .On => r.args.on.push(Rule.parse(value)?),
+        .Out => { r.args.out = .Some(value.clone()) },
+        .Snapshot => { r.args.snapshot = value.clone() },
+        .Timeout => { r.args.timeout = .Some(parse_seconds(value)?) },
+        .Until => r.args.until.push(Condition.parse(value)?),
+    }
+}
+
+priv fn Reader.check_required(r: Reader) fails { UsageError } {
+    let missing = ""
+    if r.args.snapshot.is_empty() {
+        missing.push("\n  ${Flag.Snapshot.shown()}")
+    }
+    if !r.forgetting && r.args.targets.is_empty() {
+        missing.push("\n  <TARGET>...")
+    }
+    if !missing.is_empty() {
+        fail r.misused("the following required arguments were not provided:$missing", .Snapshot)
+    }
+}
+
+priv fn valueless(flag: Flag) -> UsageError {
+    UsageError { message: "a value is required for '${flag.shown()}' but none was supplied" }
+}
+
+priv fn invalid(value: str, argument: str, reason: str) -> UsageError {
+    UsageError { message: "invalid value '$value' for '$argument': $reason" }
+}
+
+priv fn Reader.unexpected(r: Reader, given: str, similar: Option<Flag>) -> UsageError {
+    let message = "unexpected argument '$given' found"
+    if similar is .Some(flag) {
+        return r.misused("$message\n\n  tip: a similar argument exists: '--${flag.long()}'", flag)
+    }
+    if !r.forgetting {
+        message.push("\n\n  tip: to pass '$given' as a value, use '-- $given'")
+    }
+    with_usage(message, r.forgetting)
+}
+
+/// The usage error `message`, ending with a usage line of the flags given and `flag`.
+priv fn Reader.misused(r: Reader, message: str, flag: Flag) -> UsageError {
+    let given = r.used.clone()
+    if r.pending is .Value(last, _) {
+        given.push(last)
+    }
+    given.push(flag)
+    let usage = if r.forgetting { FORGET_USAGE.clone() } else { "babysit ${Flag.Snapshot.shown()}" }
+    let shown: Vec<Flag> = [.Snapshot]
+    for used in given {
+        if !shown.contains(used) {
+            shown.push(used)
+            usage.push(" ${used.shown()}")
+        }
+    }
+    if !r.forgetting {
+        usage.push(" <TARGET>...")
+    }
+    UsageError { message: "$message\n\nUsage: $usage" }
+}
+
+/// The known flag nearest `name`, a later one winning a tie.
+priv fn Reader.similar_flag(r: Reader, name: str) -> Option<Flag> {
+    let flags: [Flag] = if r.forgetting { FORGET_FLAGS } else { RUN_FLAGS }
+    let nearest: Option<Flag> = .None
+    let best = SIMILAR_ABOVE
+    for flag in flags {
+        let similarity = jaro(name, flag.long())
+        if similarity > SIMILAR_ABOVE && similarity >= best {
+            best = similarity
+            nearest = .Some(flag)
+        }
+    }
+    nearest
+}
+
+/// The Jaro similarity of two strings, from 0 to 1.
+priv fn jaro(a: str, b: str) -> f64 {
+    let left = chars_of(a)
+    let right = chars_of(b)
+    if left.is_empty() || right.is_empty() {
+        return if left.len() == right.len() { 1.0 } else { 0.0 }
+    }
+    let half = std.num.max(left.len(), right.len()) / 2
+    let reach = if half > 0 { half - 1 } else { 0 }
+    let taken: Vec<bool> = []
+    for _ in right {
+        taken.push(false)
+    }
+    let matched: Vec<std.text.Char> = []
+    for i in 0..left.len() {
+        let from = if i > reach { i - reach } else { 0 }
+        for j in from..std.num.min(i + reach + 1, right.len()) {
+            if !taken[j] && left[i] == right[j] {
+                taken[j] = true
+                matched.push(left[i])
+                break
+            }
+        }
+    }
+    if matched.is_empty() {
+        return 0.0
+    }
+    let seen: u64 = 0
+    let displaced: u64 = 0
+    for j in 0..right.len() {
+        if !taken[j] {
+            continue
+        }
+        if matched[seen] != right[j] {
+            displaced += 1
+        }
+        seen += 1
+    }
+    let matches = seen.to_f64()
+    let ordered = (seen - displaced / 2).to_f64()
+    (matches / left.len().to_f64() + matches / right.len().to_f64() + ordered / matches) / 3.0
+}
+
+priv fn chars_of(s: str) -> Vec<std.text.Char> {
+    let chars: Vec<std.text.Char> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let next = std.text.decode_char(s, at)
+        chars.push(next.c)
+        at += next.len
+    }
+    chars
+}
+
+/// Whole seconds, minutes, or hours, or a bare zero, in seconds.
+priv fn parse_seconds(given: str) -> u64 fails { Invalid } {
+    if given == "0" {
+        return 0
+    }
+    let bad = Invalid { reason: "`$given` is not a whole number of `s`, `m`, or `h`" }
+    let unit: u64 = if given.ends_with("s") {
+        1
+    } else if given.ends_with("m") {
+        SECONDS_PER_MINUTE
+    } else if given.ends_with("h") {
+        SECONDS_PER_HOUR
+    } else {
+        fail bad
+    }
+    let digits = given[..given.len() - 1].clone()
+    if digits.is_empty() || !is_digits(digits) {
+        fail bad
+    }
+    let number = std.num.parse_u64(digits) catch { _ => fail bad }
+    if number > std.u64.MAX / unit {
+        fail bad
+    }
+    number * unit
+}

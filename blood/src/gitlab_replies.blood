@@ -1,0 +1,299 @@
+namespace babysit
+
+@derive(std.Json)
+pub struct GitLab.Commit {
+    parent_ids: Vec<str>
+}
+
+/// A merge request or issue as REST reports it.
+@derive(std.Json)
+pub struct GitLab.RestTarget {
+    id: u64
+    /// `.None` on a pipeline from before GitLab numbered them per project.
+    iid: Option<u64>
+    web_url: str
+}
+
+@derive(std.Json)
+pub struct GitLab.Reply<T> {
+    data: Option<T>
+    errors: Vec<GitLab.Error> = []
+}
+
+@derive(std.Json)
+pub struct GitLab.Error {
+    message: str = ""
+}
+
+@derive(std.Json)
+pub struct GitLab.CiData {
+    project: Option<GitLab.CiProject>
+}
+
+/// A project as a job or pipeline poll sees it; the poll asks for only one of the two.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.CiProject {
+    job: Option<GitLab.CiJob>
+    pipeline: Option<GitLab.Pipeline>
+    web_url: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.CiJob {
+    finished_at: Option<str>
+    name: str
+    pipeline: GitLab.JobPipeline
+    status: str
+}
+
+@derive(std.Json)
+pub struct GitLab.JobPipeline {
+    sha: str
+    status: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.Data {
+    merge_request: Option<GitLab.MergeRequestPage>
+}
+
+@derive(std.Json)
+pub struct GitLab.IssueData {
+    issue: Option<GitLab.IssuePage>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.ViewerData {
+    current_user: Option<GitLab.Viewer>
+}
+
+@derive(std.Json)
+pub struct GitLab.Viewer {
+    id: str
+}
+
+/// A connection skipped with `@include(if: false)` is absent.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.MergeRequestPage {
+    approved_by: Option<Connection<GitLab.User>>
+    closed_at: Option<str>
+    conflicts: bool
+    /// `.None` on an instance too old to report it.
+    detailed_merge_status: Option<str>
+    diff_head_sha: Option<str>
+    /// The fallback candidate looked up again for its jobs, which may run in a fork.
+    fallback_pipeline: Option<Nodes<GitLab.Pipeline>>
+    head_pipeline: Option<GitLab.Pipeline>
+    merge_user: Option<GitLab.User>
+    mergeability_checks: Vec<GitLab.MergeabilityCheck>
+    merged_at: Option<str>
+    notes: Option<Connection<GitLab.Note>>
+    /// The merge request's own pipelines, newest first.
+    pipelines: Option<Nodes<GitLab.Pipeline>>
+    project: Option<GitLab.Project>
+    project_id: u64
+    retargeted: Option<bool>
+    reviewers: Option<Connection<GitLab.Reviewer>>
+    state: GitLab.State
+}
+
+@derive(std.Json)
+pub struct GitLab.MergeabilityCheck {
+    identifier: str
+    status: str
+}
+
+pub fn GitLab.MergeRequestPage.candidate_ids(page: GitLab.MergeRequestPage) -> Vec<str> {
+    let ids: Vec<str> = []
+    if page.pipelines is .Some(pipelines) {
+        for pipeline in pipelines.nodes {
+            ids.push(pipeline.id.clone())
+        }
+    }
+    ids
+}
+
+pub fn GitLab.MergeRequestPage.pipeline_id(page: GitLab.MergeRequestPage) -> Option<str> {
+    if page.head_pipeline is .Some(pipeline) { .Some(pipeline.id.clone()) } else { .None }
+}
+
+/// Whether GitLab cleared the head pipeline on retargeting and hasn't recorded one since.
+pub fn GitLab.MergeRequestPage.is_retargeted(page: GitLab.MergeRequestPage) -> bool {
+    page.retargeted == .Some(true)
+}
+
+pub fn GitLab.MergeRequestPage.skipped_accepted(page: GitLab.MergeRequestPage) -> bool {
+    page.project is .Some(project) && project.allow_merge_on_skipped_pipeline == .Some(true)
+}
+
+/// `.None` while GitLab is still computing it. The detailed status names only the first failing
+/// check, so a conflict or required rebase behind a draft or a missing approval is read on its
+/// own.
+pub fn GitLab.MergeRequestPage.merge(page: GitLab.MergeRequestPage) -> Option<Merge> {
+    let status = page.detailed_merge_status.clone()?
+    if status == "CHECKING" || status == "PREPARING" || status == "UNCHECKED" {
+        return .None
+    }
+    if page.conflicts {
+        return .Some(.Conflicted)
+    }
+    // GitLab's rebase check, unlike `shouldBeRebased`, stands aside where the project rebases at
+    // merge time.
+    let needs_rebase = page.mergeability_checks.any { check =>
+        check.identifier == "NEED_REBASE" && check.status == "FAILED"
+    }
+    if needs_rebase { .Some(.Behind) } else { .Some(.Clean) }
+}
+
+/// GitLab records when a merge request closed, but not who closed it or when it reopened.
+pub fn GitLab.MergeRequestPage.change(page: GitLab.MergeRequestPage) -> (Option<str>, Option<Account>) {
+    match page.state {
+        .Closed => (page.closed_at.clone(), .None),
+        .Merged => {
+            let by: Option<Account> = .None
+            if page.merge_user is .Some(user) {
+                by = .Some(user.account())
+            }
+            (page.merged_at.clone(), by)
+        },
+        .Locked | .Opened => (.None, .None),
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.Pipeline {
+    /// `.None` where the query leaves it out.
+    finished_at: Option<str>
+    id: str
+    jobs: Option<Connection<GitLab.Job>>
+    merge_request_event_type: Option<str>
+    /// The latest attempt with the highest id, which a retry replaces; `.None` where the query
+    /// leaves it out.
+    newest: Option<Nodes<GitLab.JobNode>>
+    path: str
+    sha: str
+    status: str
+}
+
+/// Whether GitLab ran the pipeline on a merge commit rather than on the head itself.
+pub fn GitLab.Pipeline.is_merged(pipeline: GitLab.Pipeline) -> bool {
+    let event = pipeline.merge_request_event_type
+    event == .Some("MERGED_RESULT") || event == .Some("MERGE_TRAIN")
+}
+
+pub fn GitLab.Pipeline.newest_job_id(pipeline: GitLab.Pipeline) -> Option<str> {
+    if pipeline.newest is .Some(newest) && !newest.nodes.is_empty() {
+        return .Some(newest.nodes[0].id.clone())
+    }
+    .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.Job {
+    allow_failure: bool
+    id: str
+    name: str
+    status: str
+    web_path: Option<str>
+}
+
+@derive(std.Json)
+pub struct GitLab.JobNode {
+    id: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.Project {
+    allow_merge_on_skipped_pipeline: Option<bool>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.IssuePage {
+    closed_at: Option<str>
+    notes: Connection<GitLab.Note>
+    state: GitLab.State
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.Note {
+    author: Option<GitLab.User>
+    body: str
+    created_at: str
+    discussion: GitLab.Discussion
+    id: str
+    last_edited_at: Option<str>
+    last_edited_by: Option<GitLab.User>
+    position: Option<GitLab.NotePosition>
+    url: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.Discussion {
+    id: str
+    resolvable: bool
+    resolved: bool
+    resolved_by: Option<GitLab.User>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.NotePosition {
+    file_path: str
+    new_line: Option<u64>
+    old_line: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.Reviewer {
+    bot: bool
+    id: str
+    merge_request_interaction: Option<GitLab.Interaction>
+    username: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitLab.Interaction {
+    review_state: str
+}
+
+@derive(std.Json)
+pub struct GitLab.User {
+    bot: bool
+    id: str
+    username: str
+}
+
+pub fn GitLab.User.account(user: GitLab.User) -> Account {
+    Account { bot: .Some(user.bot), id: .Some(user.id.clone()), login: user.username.clone() }
+}
+
+/// `locked` is a merge in progress or an issue locked to comments, so the target is still open.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum GitLab.State {
+    Closed
+    Locked
+    Merged
+    Opened
+}
+
+pub fn GitLab.State.target(state: GitLab.State) -> TargetState {
+    match state {
+        .Closed => .Closed,
+        .Locked | .Opened => .Open,
+        .Merged => .Merged,
+    }
+}

@@ -1,0 +1,59 @@
+namespace babysit
+
+/// Text split at the first or last `sep`, or `.None` without one.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let pair = s.split_once(sep) catch { NotFound { .. } => return .None }
+    .Some((pair.before, pair.after))
+}
+
+pub fn cut_last(s: str, sep: str) -> Option<(str, str)> {
+    let pair = s.rsplit_once(sep) catch { NotFound { .. } => return .None }
+    .Some((pair.before, pair.after))
+}
+
+pub fn without_prefix(s: str, prefix: str) -> Option<str> {
+    .Some(s.strip_prefix(prefix) catch { NotFound { .. } => return .None })
+}
+
+pub fn without_suffix(s: str, suffix: str) -> Option<str> {
+    .Some(s.strip_suffix(suffix) catch { NotFound { .. } => return .None })
+}
+
+pub fn is_digits(s: str) -> bool {
+    let bytes: [u8] = s
+    for byte in bytes {
+        if !std.text.is_ascii_digit(byte) { return false }
+    }
+    true
+}
+
+/// Unicode's `White_Space` property, where `std.text` knows only ASCII's.
+pub fn is_whitespace(char: u32) -> bool {
+    if char < 128 {
+        return char == ' ' || (char >= 9 && char <= 13)
+    }
+    match char {
+        0x85 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 => true,
+        _ => char >= 0x2000 && char <= 0x200a,
+    }
+}
+
+/// An I/O failure as Rust prints one, with the code beside the system's text.
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .Other(code) => code,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .UnexpectedEof => return kind.message(),
+        .WouldBlock => std.os.EAGAIN,
+        .NotPermitted => std.os.EPERM,
+    }
+    "${kind.message()} (os error $code)"
+}

@@ -1,0 +1,319 @@
+namespace babysit
+
+/// A pull request or issue as REST reports it; `pull_request` marks an issue that is one.
+@derive(std.Json)
+pub struct GitHub.RestTarget {
+    html_url: str
+    node_id: str
+    pull_request: Option<std.json.Value>
+}
+
+@derive(std.Json)
+pub struct GitHub.Reply<T> {
+    data: Option<T>
+    errors: Vec<GitHub.Error> = []
+    /// A REST-shaped error, as a secondary rate limit can arrive on a 200.
+    message: Option<str>
+}
+
+@derive(std.Json)
+pub struct GitHub.Error {
+    @std.Json(rename: "type")
+    kind: Option<str>
+    message: str = ""
+    path: Vec<std.json.Value> = []
+}
+
+pub fn GitHub.Error.is_missing_node(error: GitHub.Error) -> bool {
+    error.kind == .Some("NOT_FOUND") && error.path.len() == 1 && error.path[0].as_str() == .Some("node")
+}
+
+pub fn GitHub.Error.is_rate_limit(error: GitHub.Error) -> bool {
+    error.kind == .Some("RATE_LIMITED") || GitHub.names_secondary_limit(error.message)
+}
+
+@derive(std.Json)
+pub struct GitHub.RestError {
+    message: str
+}
+
+@derive(Copy, std.Json)
+pub struct GitHub.Data<T> {
+    node: Option<T>
+}
+
+@derive(std.Json)
+pub struct GitHub.ViewerData {
+    viewer: GitHub.Viewer
+}
+
+@derive(std.Json)
+pub struct GitHub.Viewer {
+    id: str
+}
+
+/// A connection skipped with `@include(if: false)` is absent.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.PullRequestPage {
+    /// `.None` once the base branch is deleted.
+    base_ref: Option<GitHub.BaseRef>
+    commits: Nodes<GitHub.CommitNode>
+    comments: Option<Connection<GitHub.Comment>>
+    dismissals: Option<Connection<GitHub.Dismissal>>
+    head_ref_oid: str
+    merge_state_status: str
+    mergeable: str
+    merged_at: Option<str>
+    merged_by: Option<GitHub.Author>
+    review_threads: Option<Connection<GitHub.Thread>>
+    reviews: Option<Connection<GitHub.Review>>
+    state: GitHub.State
+    state_changes: Nodes<GitHub.StateChange>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.IssuePage {
+    comments: Connection<GitHub.Comment>
+    state: GitHub.State
+    state_changes: Nodes<GitHub.StateChange>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.StateChange {
+    @std.Json(rename: "__typename")
+    event: GitHub.StateEvent
+    actor: Option<GitHub.Author>
+    created_at: str
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum GitHub.StateEvent {
+    ClosedEvent
+    ReopenedEvent
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.ThreadPage {
+    comments: Connection<GitHub.Comment>
+    pull_request: GitHub.PullRequestHead
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.PullRequestHead {
+    head_ref_oid: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.BaseRef {
+    /// Classic branch protection in full, `.None` unless the viewer administers the repository.
+    branch_protection_rule: Option<GitHub.BranchProtectionRule>
+    /// Classic branch protection as it binds the viewer, so empty for an admin it doesn't bind.
+    ref_update_rule: Option<GitHub.RefUpdateRule>
+    rules: Option<Connection<GitHub.RulesetRule>>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.BranchProtectionRule {
+    required_status_checks: Vec<GitHub.ProtectionCheck> = []
+}
+
+@derive(std.Json)
+pub struct GitHub.ProtectionCheck {
+    app: Option<GitHub.DatabaseId>
+    context: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.RefUpdateRule {
+    required_status_check_contexts: Vec<str> = []
+}
+
+/// One rule of a ruleset, which lists checks only when it requires them.
+@derive(std.Json)
+pub struct GitHub.RulesetRule {
+    parameters: Option<GitHub.RulesetParameters>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.RulesetParameters {
+    required_status_checks: Vec<GitHub.RulesetCheck> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.RulesetCheck {
+    context: str
+    integration_id: Option<u64>
+}
+
+@derive(std.Json)
+pub struct GitHub.CommitNode {
+    commit: GitHub.Commit
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.Commit {
+    check_suites: Option<Connection<GitHub.Suite>>
+    oid: str
+    status_check_rollup: Option<GitHub.Rollup>
+}
+
+@derive(std.Json)
+pub struct GitHub.Rollup {
+    contexts: Option<Connection<GitHub.Context>>
+    state: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "__typename", rename_all_fields: "camelCase")
+pub enum GitHub.Context {
+    CheckRun {
+        check_suite: Option<GitHub.CheckSuite>
+        conclusion: Option<str>
+        database_id: u64
+        details_url: Option<str>
+        is_required: bool
+        name: str
+        status: str
+    }
+    StatusContext { context: str, is_required: bool, state: str, target_url: Option<str> }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.CheckSuite {
+    app: Option<GitHub.DatabaseId>
+    /// Present only for GitHub Actions, whose check run ids are job ids.
+    workflow_run: Option<GitHub.WorkflowRun>
+}
+
+@derive(std.Json)
+pub struct GitHub.WorkflowRun {
+    event: str
+    workflow: GitHub.DatabaseId
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.DatabaseId {
+    database_id: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.Suite {
+    check_runs: GitHub.TotalCount
+    conclusion: Option<str>
+    workflow_run: Option<GitHub.SuiteRun>
+}
+
+@derive(std.Json)
+pub struct GitHub.SuiteRun {
+    url: str
+    workflow: GitHub.WorkflowName
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.TotalCount {
+    total_count: u64
+}
+
+@derive(std.Json)
+pub struct GitHub.WorkflowName {
+    name: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.Comment {
+    author: Option<GitHub.Author>
+    body: str
+    created_at: str
+    editor: Option<GitHub.Author>
+    full_database_id: str
+    last_edited_at: Option<str>
+    pull_request_review: Option<GitHub.ReviewRef>
+    url: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.Dismissal {
+    actor: Option<GitHub.Author>
+    created_at: str
+    review: Option<GitHub.ReviewRef>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.ReviewRef {
+    full_database_id: str
+    state: GitHub.ReviewState
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.Review {
+    author: Option<GitHub.Author>
+    body: str
+    full_database_id: str
+    state: GitHub.ReviewState
+    submitted_at: Option<str>
+    url: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum GitHub.ReviewState {
+    Approved
+    ChangesRequested
+    Commented
+    Dismissed
+    Pending
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitHub.Thread {
+    comments: Connection<GitHub.Comment>
+    id: str
+    is_resolved: bool
+    line: Option<u64>
+    path: str
+    resolved_by: Option<GitHub.Author>
+}
+
+@derive(std.Json)
+pub struct GitHub.Author {
+    @std.Json(rename: "__typename")
+    typename: str
+    id: Option<str>
+    login: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum GitHub.State {
+    Closed
+    Merged
+    Open
+}
+
+pub fn GitHub.State.target(state: GitHub.State) -> TargetState {
+    match state {
+        .Closed => .Closed,
+        .Merged => .Merged,
+        .Open => .Open,
+    }
+}

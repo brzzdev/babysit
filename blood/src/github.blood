@@ -1,0 +1,688 @@
+namespace babysit
+
+const ACTION_REQUIRED: str = "ACTION_REQUIRED"
+const BOT_SUFFIX: str = "[bot]"
+const GH_EXIT_AUTH: i32 = 4
+/// The rollup and status-context state of a required check that has not reported.
+const EXPECTED: str = "EXPECTED"
+const SECONDARY_RATE_LIMIT: str = "secondary rate limit"
+const STATUS_FORBIDDEN: u16 = 403
+const STATUS_GONE: u16 = 410
+const STATUS_NOT_FOUND: u16 = 404
+const STATUS_TOO_MANY_REQUESTS: u16 = 429
+const STATUS_UNAUTHORIZED: u16 = 401
+
+pub fn GitHub.resolve(host: str, kind: TargetKind, number: u64, project: str, deadline: Option<Time>) -> (Target, Hints) needs { Commands } fails { Failure } {
+    // The issues endpoint answers for a pull request too, with its own URL and node id.
+    let resource = if kind == .Issue { "issues" } else { "pulls" }
+    let path = "repos/$project/$resource/$number"
+    let (response, hints) = GitHub.call(["api", "-i", "--hostname", host.clone(), path], deadline)?
+    if GitHub.body_names_secondary_limit(response.body) {
+        fail .RateLimited { forge: .GitHub, hints }
+    }
+    let found: GitHub.RestTarget = GitHub.decode(response.body) catch {
+        failure => fail Failure.paced(move failure, hints),
+    }
+    let target = Target {
+        forge: .GitHub,
+        forge_id: found.node_id.clone(),
+        host: host.clone(),
+        kind: if found.pull_request.is_some() { .ChangeRequest } else { kind },
+        url: found.html_url.clone(),
+    }
+    (target, hints)
+}
+
+pub fn GitHub.poll(target: Target, deadline: Option<Time>) -> (Poll, Hints) needs { Commands } fails { Failure } {
+    let hints = Hints {}
+    let polled = if target.kind == .Issue {
+        try GitHub.poll_issue(target, deadline, mut hints)
+    } else {
+        try GitHub.poll_pages(target, deadline, mut hints)
+    }
+    match move polled {
+        .Ok(poll) => (poll, hints),
+        .Err(failure) => fail Failure.paced(move failure, hints),
+    }
+}
+
+pub fn GitHub.viewer(host: str, deadline: Option<Time>) -> (str, Hints) needs { Commands } fails { Failure } {
+    let hints = Hints {}
+    let reply = GitHub.graphql<GitHub.ViewerData>(host, GITHUB_VIEWER_QUERY, [], deadline, mut hints) catch {
+        failure => fail Failure.paced(move failure, hints),
+    }
+    let .Some(data) = reply.data else {
+        fail Failure.paced(GitHub.transient("gh returned no viewer"), hints)
+    }
+    (data.viewer.id.clone(), hints)
+}
+
+/// The reply and its pacing, or the failure, classified from stdout before stderr.
+priv fn GitHub.call(args: Vec<str>, deadline: Option<Time>) -> (Response, Hints) needs { Commands } fails { Failure } {
+    let output = run_cli(.GitHub, "gh", args, deadline)?
+    let reason = output.stderr.trim()
+    if output.code == .Some(GH_EXIT_AUTH) {
+        fail GitHub.fatal(.Auth, reason)
+    }
+    let .Some(response) = Response.parse(output.stdout) else {
+        fail GitHub.transient("gh printed no HTTP reply: $reason")
+    }
+    let hints = GitHub.pacing(response)
+    if response.is_success() {
+        return (response, hints)
+    }
+    if GitHub.is_rate_limited(response) {
+        fail .RateLimited { forge: .GitHub, hints }
+    }
+    match response.status {
+        STATUS_UNAUTHORIZED | STATUS_FORBIDDEN => fail GitHub.fatal(.Auth, reason),
+        // A deleted issue, or any issue where issues are disabled, is gone.
+        STATUS_GONE | STATUS_NOT_FOUND => {
+            fail GitHub.fatal(.TargetNotFound, "not found or not visible to gh: $reason")
+        },
+        status => fail .Transient { forge: .GitHub, hints, message: "HTTP $status: $reason" },
+    }
+}
+
+/// Pages every connection to its end, failing the poll if the head moves between pages.
+priv fn GitHub.poll_pages(target: Target, deadline: Option<Time>, mut hints: Hints) -> Poll needs { Commands } fails { Failure } {
+    let checks = Paged.new<GitHub.Context>(.GitHub, "checks")
+    let comments = Paged.new<GitHub.Comment>(.GitHub, "comments")
+    let dismissals = Paged.new<GitHub.Dismissal>(.GitHub, "dismissals")
+    let reviews = Paged.new<GitHub.Review>(.GitHub, "reviews")
+    let rules = Paged.new<GitHub.RulesetRule>(.GitHub, "rules")
+    let suites = Paged.new<GitHub.Suite>(.GitHub, "suites")
+    let threads = Paged.new<GitHub.Thread>(.GitHub, "threads")
+    let classic: Option<Vec<GitHub.Requirement>> = .None
+    let first: Option<GitHub.Standing> = .None
+    let head = ""
+    let rollup_state: Option<str> = .None
+    loop {
+        let variables: Vec<str> = ["-f", "id=${target.forge_id}"]
+        checks.ask(mut variables)
+        comments.ask(mut variables)
+        dismissals.ask(mut variables)
+        reviews.ask(mut variables)
+        rules.ask(mut variables)
+        suites.ask(mut variables)
+        threads.ask(mut variables)
+        let found = GitHub.query<GitHub.PullRequestPage>(target, GITHUB_POLL_QUERY, variables, deadline, mut hints)?
+        let .Some(page) = found else { fail GitHub.gone(target) }
+        let GitHub.PullRequestPage {
+            base_ref,
+            commits,
+            comments: comment_page,
+            dismissals: dismissal_page,
+            head_ref_oid,
+            merge_state_status,
+            mergeable,
+            merged_at,
+            merged_by,
+            review_threads,
+            reviews: review_page,
+            state,
+            state_changes,
+        } = page
+        // CI is judged on the head only, so a latest listed commit that isn't it has none.
+        let rollup: Option<GitHub.Rollup> = .None
+        let head_suites: Option<Connection<GitHub.Suite>> = .None
+        let Nodes { nodes: commits } = commits
+        for node in move commits {
+            let GitHub.CommitNode { commit } = node
+            let GitHub.Commit { check_suites, oid, status_check_rollup } = commit
+            if oid == head_ref_oid {
+                rollup = status_check_rollup
+                head_suites = check_suites
+                break
+            }
+        }
+        if first.is_none() {
+            // A head with no CI has no rollup, so there are no checks to page.
+            if rollup is .Some(rollup) {
+                rollup_state = .Some(rollup.state.clone())
+            } else {
+                checks.finish()
+            }
+            if head_suites.is_none() {
+                suites.finish()
+            }
+            if base_ref is .Some(base) {
+                classic = .Some(base.classic())
+            } else {
+                rules.finish()
+            }
+            head = head_ref_oid
+            first = .Some(GitHub.Standing {
+                merge_state_status,
+                mergeable,
+                merged_at,
+                merged_by,
+                state: state.target(),
+                state_changes: state_changes.nodes,
+            })
+        } else {
+            same_head(.GitHub, head, head_ref_oid)?
+        }
+        let contexts: Option<Connection<GitHub.Context>> = .None
+        if move rollup is .Some(rollup) {
+            contexts = rollup.contexts
+        }
+        checks.take(move contexts)?
+        comments.take(move comment_page)?
+        dismissals.take(move dismissal_page)?
+        reviews.take(move review_page)?
+        let ruleset: Option<Connection<GitHub.RulesetRule>> = .None
+        if move base_ref is .Some(base) {
+            ruleset = base.rules
+        }
+        rules.take(move ruleset)?
+        suites.take(move head_suites)?
+        threads.take(move review_threads)?
+        let checked = checks.done() && suites.done() && rules.done()
+        let discussed = comments.done() && dismissals.done() && reviews.done() && threads.done()
+        if checked && discussed {
+            break
+        }
+    }
+    let polled_threads: Vec<Thread> = []
+    for node in move threads.nodes {
+        let GitHub.Thread { comments: first_page, id, is_resolved, line, path, resolved_by } = node
+        let submitted: Vec<Comment> = []
+        for comment in move GitHub.thread_comments(target, head, id, move first_page, deadline, mut hints)? {
+            if !comment.is_draft() {
+                submitted.push(GitHub.comment(move comment))
+            }
+        }
+        // A thread of only draft comments is the viewer's own unsubmitted one.
+        if submitted.is_empty() {
+            continue
+        }
+        polled_threads.push(Thread {
+            id,
+            position: .Some(Position { line, path }),
+            reply_to: submitted[0].id.clone(),
+            resolved: is_resolved,
+            resolved_by: GitHub.account(resolved_by),
+            url: submitted[0].url.clone(),
+            comments: submitted,
+        })
+    }
+    let polled_comments: Vec<Comment> = []
+    for node in move comments.nodes {
+        polled_comments.push(GitHub.comment(move node))
+    }
+    let polled_reviews: Vec<Review> = []
+    for node in move reviews.nodes {
+        if GitHub.review(move node, dismissals.nodes) is .Some(review) {
+            polled_reviews.push(review.clone())
+        }
+    }
+    let required = GitHub.required_checks(classic, rules.nodes)
+    let poll = Poll {
+        ci: GitHub.ci(rollup_state, checks.nodes, suites.nodes, required),
+        comments: polled_comments,
+        head: .Some(head),
+        reviews: polled_reviews,
+        state: .Open,
+        threads: polled_threads,
+        url: target.url.clone(),
+    }
+    if first is .Some(standing) {
+        let (at, by) = standing.change()
+        poll.merge = standing.merge()
+        poll.state = standing.state
+        poll.state_changed_at = at
+        poll.state_changed_by = by
+    }
+    poll
+}
+
+/// Pages the issue's comments to their end.
+priv fn GitHub.poll_issue(target: Target, deadline: Option<Time>, mut hints: Hints) -> Poll needs { Commands } fails { Failure } {
+    let comments = Paged.new<GitHub.Comment>(.GitHub, "comments")
+    loop {
+        let variables: Vec<str> = ["-f", "id=${target.forge_id}"]
+        comments.ask(mut variables)
+        let found = GitHub.query<GitHub.IssuePage>(target, GITHUB_ISSUE_POLL_QUERY, variables, deadline, mut hints)?
+        let .Some(page) = found else { fail GitHub.gone(target) }
+        let GitHub.IssuePage { comments: comment_page, state, state_changes } = page
+        comments.take(.Some(comment_page))?
+        if !comments.done() {
+            continue
+        }
+        let polled: Vec<Comment> = []
+        for node in move comments.nodes {
+            polled.push(GitHub.comment(move node))
+        }
+        let (at, by) = GitHub.latest_change(state.target(), state_changes.nodes)
+        return Poll {
+            comments: polled,
+            state: state.target(),
+            state_changed_at: at,
+            state_changed_by: by,
+            url: target.url.clone(),
+        }
+    }
+}
+
+/// A thread's comments, paging past the first page the poll query brought, still on `head`.
+priv fn GitHub.thread_comments(target: Target, head: str, thread_id: str, move first: Connection<GitHub.Comment>, deadline: Option<Time>, mut hints: Hints) -> Vec<GitHub.Comment> needs { Commands } fails { Failure } {
+    let comments = Paged.new<GitHub.Comment>(.GitHub, "comments")
+    comments.take(.Some(first))?
+    while !comments.done() {
+        let variables: Vec<str> = ["-f", "id=$thread_id"]
+        comments.ask(mut variables)
+        let found = GitHub.query<GitHub.ThreadPage>(target, GITHUB_THREAD_COMMENTS_QUERY, variables, deadline, mut hints)?
+        let .Some(page) = found else {
+            fail GitHub.transient("review thread $thread_id vanished")
+        }
+        let GitHub.ThreadPage { comments: comment_page, pull_request } = page
+        same_head(.GitHub, head, pull_request.head_ref_oid)?
+        comments.take(.Some(comment_page))?
+    }
+    comments.nodes
+}
+
+/// The queried `node`, or `.None` where GitHub reports it `NOT_FOUND`.
+priv fn GitHub.query<T: std.Json>(target: Target, query: str, variables: Vec<str>, deadline: Option<Time>, mut hints: Hints) -> Option<T> needs { Commands } fails { Failure } {
+    let GitHub.Reply { data, errors, message: _ } = GitHub.graphql<GitHub.Data<T>>(target.host, query, variables, deadline, mut hints)?
+    let node: Option<T> = .None
+    if move data is .Some(data) {
+        node = data.node
+    }
+    if node.is_none() && errors.is_empty() {
+        fail GitHub.transient("${target.url} returned a null node with no error")
+    }
+    node
+}
+
+/// The decoded reply, folding its pacing into `hints`; any GraphQL error but a missing `node`
+/// fails the call.
+priv fn GitHub.graphql<T: std.Json>(host: str, query: str, variables: Vec<str>, deadline: Option<Time>, mut hints: Hints) -> GitHub.Reply<T> needs { Commands } fails { Failure } {
+    let args: Vec<str> = ["api", "-i", "--hostname", host.clone(), "graphql", "-f", "query=$query"]
+    for variable in variables {
+        args.push(variable.clone())
+    }
+    let (response, pacing) = GitHub.call(args, deadline)?
+    hints = hints.merge(pacing)
+    let reply: GitHub.Reply<T> = GitHub.decode(response.body)?
+    let secondary = reply.message is .Some(message) && GitHub.names_secondary_limit(message)
+    if secondary || reply.errors.any({ error => error.is_rate_limit() }) {
+        fail .RateLimited { forge: .GitHub, hints: pacing }
+    }
+    if reply.errors.find_index({ error => !error.is_missing_node() }) is .Some(at) {
+        fail GitHub.transient(reply.errors[at].message)
+    }
+    reply
+}
+
+priv fn GitHub.pacing(response: Response) -> Hints {
+    let reset: Option<Time> = .None
+    if GitHub.quota_spent(response) && response.seconds("x-ratelimit-reset") is .Some(since_epoch) {
+        reset = .Some(Time.from_unix(since_epoch))
+    }
+    Hints {
+        poll_interval: response.seconds("x-poll-interval"),
+        reset,
+        retry_after: response.seconds("retry-after"),
+    }
+}
+
+/// A failed reply is a rate limit when it is a 429, spends the quota, or is a 403 naming a
+/// secondary limit. A `retry-after` alone is not one.
+priv fn GitHub.is_rate_limited(response: Response) -> bool {
+    if response.status == STATUS_TOO_MANY_REQUESTS || GitHub.quota_spent(response) {
+        return true
+    }
+    response.status == STATUS_FORBIDDEN && GitHub.body_names_secondary_limit(response.body)
+}
+
+priv fn GitHub.quota_spent(response: Response) -> bool {
+    response.header("x-ratelimit-remaining") == .Some("0")
+}
+
+priv fn GitHub.body_names_secondary_limit(body: str) -> bool {
+    let error: GitHub.RestError = std.json.decode(body) catch { std.json.Bad { .. } => return false }
+    GitHub.names_secondary_limit(error.message)
+}
+
+pub fn GitHub.names_secondary_limit(message: str) -> bool {
+    std.text.ascii_lower_str(message).contains(SECONDARY_RATE_LIMIT)
+}
+
+priv fn GitHub.gone(target: Target) -> Failure {
+    GitHub.fatal(.TargetNotFound, "${target.url} is gone: deleted, transferred, or no longer visible to gh's account")
+}
+
+priv fn GitHub.decode<T: std.Json>(body: str) -> T fails { Failure } {
+    std.json.decode(body) catch {
+        bad => fail GitHub.transient("unreadable reply from gh: ${bad.format()}"),
+    }
+}
+
+priv fn GitHub.transient(message: str) -> Failure {
+    Failure.transient(.GitHub, message)
+}
+
+priv fn GitHub.fatal(kind: ErrorKind, message: str) -> Failure {
+    Failure.fatal(.GitHub, kind, message)
+}
+
+/// GraphQL reports a bot's login bare where REST suffixes it `[bot]`, except through `User`-typed
+/// fields such as `resolvedBy`, which name an app by its suffixed login.
+priv fn GitHub.account(named: Option<GitHub.Author>) -> Option<Account> {
+    let .Some(author) = named else { return .None }
+    let is_bot = author.typename == "Bot"
+    let bot: Option<bool> = match author.typename {
+        "Bot" => .Some(true),
+        "User" => .Some(author.login.ends_with(BOT_SUFFIX)),
+        _ => .None,
+    }
+    let login = if is_bot { "${author.login}$BOT_SUFFIX" } else { author.login.clone() }
+    .Some(Account { bot, id: author.id.clone(), login })
+}
+
+priv fn GitHub.comment(move node: GitHub.Comment) -> Comment {
+    let GitHub.Comment {
+        author,
+        body,
+        created_at,
+        editor,
+        full_database_id,
+        last_edited_at,
+        pull_request_review,
+        url,
+    } = node
+    let review_id: Option<str> = .None
+    if pull_request_review is .Some(review) {
+        review_id = .Some(review.full_database_id.clone())
+    }
+    Comment {
+        actor: GitHub.account(author),
+        at: created_at,
+        body,
+        edited_at: last_edited_at,
+        editor: GitHub.account(editor),
+        id: full_database_id,
+        reply_to: .None,
+        review_id,
+        url,
+    }
+}
+
+priv fn GitHub.Comment.is_draft(c: GitHub.Comment) -> bool {
+    c.pull_request_review is .Some(review) && review.state == .Pending
+}
+
+/// A pending review is the viewer's unsubmitted draft, so it is left out.
+priv fn GitHub.review(move node: GitHub.Review, dismissals: Vec<GitHub.Dismissal>) -> Option<Review> {
+    let GitHub.Review { author, body, full_database_id: id, state, submitted_at, url } = node
+    let state: ReviewState = match state {
+        .Approved => .Approved,
+        .ChangesRequested => .ChangesRequested,
+        .Commented => .Commented,
+        .Dismissed => .Dismissed,
+        .Pending => return .None,
+    }
+    if submitted_at.is_none() {
+        return .None
+    }
+    let withdrawn_at: Option<str> = .None
+    let withdrawn_by: Option<Account> = .None
+    for dismissal in dismissals {
+        if dismissal.review is .Some(review) && review.full_database_id == id {
+            withdrawn_at = .Some(dismissal.created_at.clone())
+            withdrawn_by = GitHub.account(dismissal.actor)
+        }
+    }
+    .Some(Review {
+        actor: GitHub.account(author),
+        at: submitted_at,
+        body,
+        forge_id: .Some(id.clone()),
+        id,
+        state,
+        url,
+        withdrawn_at,
+        withdrawn_by,
+    })
+}
+
+priv struct GitHub.Requirement {
+    app: GitHub.RequiredApp
+    context: str
+}
+
+@derive(Copy)
+priv enum GitHub.RequiredApp {
+    Any
+    Only(u64)
+    /// The requirement may name an app the source doesn't show, as `refUpdateRule` never does.
+    Unknown
+}
+
+/// An app id where the requirement names one, any app where it names none.
+priv fn GitHub.RequiredApp.named(id: Option<u64>) -> GitHub.RequiredApp {
+    if id is .Some(app) { .Only(app) } else { .Any }
+}
+
+priv fn GitHub.BaseRef.classic(base: GitHub.BaseRef) -> Vec<GitHub.Requirement> {
+    let requirements: Vec<GitHub.Requirement> = []
+    if base.branch_protection_rule is .Some(rule) {
+        for check in rule.required_status_checks {
+            let id: Option<u64> = if check.app is .Some(app) { .Some(app.database_id) } else { .None }
+            requirements.push(GitHub.Requirement {
+                app: GitHub.RequiredApp.named(id),
+                context: check.context.clone(),
+            })
+        }
+    }
+    if base.ref_update_rule is .Some(rule) {
+        for context in rule.required_status_check_contexts {
+            requirements.push(GitHub.Requirement { app: .Unknown, context: context.clone() })
+        }
+    }
+    requirements
+}
+
+/// The base branch's required checks from classic protection and rulesets, or `.None` where
+/// classic protection couldn't be read.
+priv fn GitHub.required_checks(move classic: Option<Vec<GitHub.Requirement>>, rules: Vec<GitHub.RulesetRule>) -> Option<Vec<GitHub.Requirement>> {
+    let .Some(required) = move classic else { return .None }
+    for rule in rules {
+        let .Some(parameters) = rule.parameters else { continue }
+        for check in parameters.required_status_checks {
+            required.push(GitHub.Requirement {
+                app: GitHub.RequiredApp.named(check.integration_id),
+                context: check.context.clone(),
+            })
+        }
+    }
+    .Some(required)
+}
+
+priv fn GitHub.Context.is_required(context: GitHub.Context) -> bool {
+    match context {
+        .CheckRun { is_required, .. } | .StatusContext { is_required, .. } => is_required,
+    }
+}
+
+/// Where the apps can't be compared, GitHub's own `isRequired` flag says whether it was.
+priv fn GitHub.Context.meets(context: GitHub.Context, requirement: GitHub.Requirement) -> bool {
+    match context {
+        .CheckRun { name, check_suite, is_required, .. } => {
+            if name != requirement.context {
+                return false
+            }
+            match requirement.app {
+                .Any => true,
+                .Only(required) => {
+                    check_suite is .Some(suite) && suite.app is .Some(app) && app.database_id == required
+                },
+                .Unknown => is_required,
+            }
+        },
+        // A status names no app.
+        .StatusContext { context: name, is_required, .. } => {
+            name == requirement.context && (requirement.app is .Any || is_required)
+        },
+    }
+}
+
+/// What attempts of one check share besides its name: its workflow and the event that triggered
+/// it, or its app outside Actions.
+priv fn GitHub.CheckSuite.source(of: Option<GitHub.CheckSuite>) -> Option<(u64, Option<str>)> {
+    let .Some(suite) = of else { return .None }
+    if suite.workflow_run is .Some(run) {
+        return .Some((run.workflow.database_id, .Some(run.event.clone())))
+    }
+    if suite.app is .Some(app) {
+        return .Some((app.database_id, .None))
+    }
+    .None
+}
+
+/// Whether a later attempt of the check run `name` stands in for the one with `id`.
+priv fn GitHub.is_superseded(contexts: Vec<GitHub.Context>, name: str, id: u64, suite: Option<GitHub.CheckSuite>) -> bool {
+    for other in contexts {
+        let .CheckRun { name: other_name, database_id, check_suite, .. } = other else { continue }
+        if other_name == name && database_id > id && GitHub.CheckSuite.source(check_suite) == GitHub.CheckSuite.source(suite) {
+            return true
+        }
+    }
+    false
+}
+
+/// The head's checks at their latest attempts, deciding on the required ones when any exist, or
+/// `.None` where the head has neither a rollup nor a held workflow.
+/// `required` is `.None` where the base branch's required set couldn't be read.
+priv fn GitHub.ci(rollup_state: Option<str>, contexts: Vec<GitHub.Context>, suites: Vec<GitHub.Suite>, required: Option<Vec<GitHub.Requirement>>) -> Option<Ci> {
+    let any_required = contexts.any { context => context.is_required() }
+    // A required check yet to report holds green back but not amber: GitHub doesn't list the
+    // jobs held behind an approval.
+    let all_reported = false
+    if required is .Some(requirements) {
+        any_required = any_required || !requirements.is_empty()
+        all_reported = requirements.all { requirement => contexts.any { context => context.meets(requirement) } }
+    }
+    let expected_seen = false
+    let checks: Vec<Check> = []
+    for context in contexts {
+        let deciding = context.is_required() || !any_required
+        match context {
+            .CheckRun { check_suite, conclusion, database_id, details_url, name, status, .. } => {
+                if GitHub.is_superseded(contexts, name, database_id, check_suite) {
+                    continue
+                }
+                let on_actions = check_suite is .Some(suite) && suite.workflow_run.is_some()
+                checks.push(Check {
+                    assessment: GitHub.check_run_assessment(status, conclusion),
+                    conclusion: std.text.ascii_lower_str(conclusion ?? status),
+                    deciding,
+                    job_id: if on_actions { .Some("$database_id") } else { .None },
+                    name: name.clone(),
+                    url: details_url.clone(),
+                })
+            },
+            .StatusContext { context: name, state, target_url, .. } => {
+                expected_seen = expected_seen || state == EXPECTED
+                checks.push(Check {
+                    assessment: GitHub.status_assessment(state),
+                    conclusion: std.text.ascii_lower_str(state),
+                    deciding,
+                    job_id: .None,
+                    name: name.clone(),
+                    url: target_url.clone(),
+                })
+            },
+        }
+    }
+    // An expecting rollup with no expected context awaits a required check the base's
+    // protection doesn't show.
+    let required_known = all_reported && (expected_seen || rollup_state != .Some(EXPECTED))
+    // A required check yet to report may sit behind the approval.
+    let held_deciding = !any_required || !required_known
+    for suite in suites {
+        // A suite awaiting a maintainer's approval has started no check run.
+        if suite.conclusion != .Some(ACTION_REQUIRED) || suite.check_runs.total_count > 0 {
+            continue
+        }
+        let .Some(run) = suite.workflow_run else { continue }
+        checks.push(Check {
+            assessment: .Waiting,
+            conclusion: std.text.ascii_lower_str(ACTION_REQUIRED),
+            deciding: held_deciding,
+            job_id: .None,
+            name: run.workflow.name.clone(),
+            url: .Some(run.url.clone()),
+        })
+    }
+    if rollup_state.is_none() && checks.is_empty() {
+        return .None
+    }
+    .Some(Ci { checks, required_known })
+}
+
+/// A completed run without a conclusion, or a word this mapping doesn't know, is unsettled.
+priv fn GitHub.check_run_assessment(status: str, conclusion: Option<str>) -> Assessment {
+    let .Some(word) = conclusion else {
+        return if status == "WAITING" { .Waiting } else { .Pending }
+    }
+    match word {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => .Passed,
+        "CANCELLED" | "FAILURE" | "STARTUP_FAILURE" | "TIMED_OUT" => .Failed,
+        "ACTION_REQUIRED" | "STALE" => .Waiting,
+        _ => .Pending,
+    }
+}
+
+priv fn GitHub.status_assessment(state: str) -> Assessment {
+    match state {
+        "SUCCESS" => .Passed,
+        "ERROR" | "FAILURE" => .Failed,
+        "EXPECTED" => .Waiting,
+        _ => .Pending,
+    }
+}
+
+priv struct GitHub.Standing {
+    merge_state_status: str
+    mergeable: str
+    merged_at: Option<str>
+    merged_by: Option<GitHub.Author>
+    state: TargetState
+    /// The latest close or reopen, which is a merged pull request's close too.
+    state_changes: Vec<GitHub.StateChange>
+}
+
+priv fn GitHub.Standing.merge(s: GitHub.Standing) -> Option<Merge> {
+    if s.mergeable == "CONFLICTING" {
+        return .Some(.Conflicted)
+    }
+    if s.mergeable == "UNKNOWN" || s.merge_state_status == "UNKNOWN" {
+        return .None
+    }
+    if s.merge_state_status == "BEHIND" { .Some(.Behind) } else { .Some(.Clean) }
+}
+
+/// When and by whom the pull request entered its state.
+priv fn GitHub.Standing.change(s: GitHub.Standing) -> (Option<str>, Option<Account>) {
+    if s.state == .Merged {
+        return (s.merged_at.clone(), GitHub.account(s.merged_by))
+    }
+    GitHub.latest_change(s.state, s.state_changes)
+}
+
+/// When and by whom the latest close or reopen happened, if it set the current state.
+priv fn GitHub.latest_change(state: TargetState, changes: Vec<GitHub.StateChange>) -> (Option<str>, Option<Account>) {
+    if changes.is_empty() {
+        return (.None, .None)
+    }
+    let latest = changes[changes.len() - 1].clone()
+    let closed = state == .Closed && latest.event == .ClosedEvent
+    let reopened = state == .Open && latest.event == .ReopenedEvent
+    if !closed && !reopened {
+        return (.None, .None)
+    }
+    (.Some(latest.created_at.clone()), GitHub.account(latest.actor))
+}

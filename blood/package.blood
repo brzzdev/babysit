@@ -1,0 +1,7 @@
+/// A port of babysit from Rust, kept to compare the two.
+Package {
+    name: "babysit"
+    version: "0.7.0"
+    src: "src"
+    entry: "babysit.main"
+}

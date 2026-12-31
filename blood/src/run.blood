@@ -1,0 +1,646 @@
+namespace babysit
+
+const EXIT_FORGOTTEN: u8 = 0
+/// Consecutive failed polls of one target that end the run.
+const GIVE_UP_AFTER: u64 = 10
+const RATE_LIMIT_WAIT_SECONDS: u64 = 60
+const RATE_LIMIT_WAIT_MAX_SECONDS: u64 = 900
+
+/// A usage error found after argument parsing, such as an unreadable snapshot file.
+pub struct UsageError {
+    pub message: str
+}
+
+/// What a run needs of the machine.
+pub layer Machine = { Commands, std.sys.SystemFs, std.sys.SystemStdio }
+
+/// Watches the targets until the run ends; prints, saves, and returns the exit code.
+pub fn run(args: Args) -> u8 needs { Machine } fails { UsageError } {
+    let now = Time.now()
+    let _ = reach(now, "--interval", args.interval)?
+    check_out(args)?
+    let deadline: Option<Time> = if args.timeout is .Some(timeout) {
+        .Some(reach(now, "--timeout", timeout)?)
+    } else {
+        .None
+    }
+    let schedule = Schedule.new(args, deadline)
+    let lock = lock_snapshot_file(args.snapshot) catch {
+        error => return print(snapshot_file_failure(args.snapshot, error)?, args.out),
+    }
+    let ended = try run_locked(args, move schedule, now)
+    unlock_snapshot_file(move lock)
+    ended?
+}
+
+priv fn run_locked(args: Args, move schedule: Schedule, now: Time) -> u8 needs { Machine } fails { UsageError } {
+    let file = SnapshotFile.read(args.snapshot) catch {
+        error => return print(snapshot_file_failure(args.snapshot, error)?, args.out),
+    }
+    // Taking the lock creates its file, so a link there now shows where it leads.
+    check_out(args)?
+    let locator = Locator.new(schedule.call_deadline)
+    let pending: Vec<Pending> = []
+    for name in args.targets {
+        let reference = locator.locate(name) catch {
+            error => return print(unresolved(name.given(), error)?, args.out),
+        }
+        pending.push(Pending {
+            attempts: Attempts { next: now },
+            given: name.given(),
+            order: pending.len(),
+            reference,
+        })
+    }
+    // A run that ends without an envelope then leaves no earlier run's to mistake for its own.
+    if args.out is .Some(out) {
+        remove_if_present(out) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("babysit: could not clear $out: ${io_reason(kind)}")
+                return EXIT_ERROR
+            },
+        }
+    }
+    let watch = Watch.new(args, move pending, move schedule, now)
+    let write_failed = false
+    let envelope = watch.run(args, mut file) catch {
+        std.sys.IoError { kind, .. } => {
+            write_failed = true
+            local_failure(.SnapshotIo, "${args.snapshot}: ${io_reason(kind)}")
+        },
+    }
+    for tracked in watch.tracked {
+        if tracked.polled is .Some(snapshot) {
+            envelope.targets.push(Summary.new(tracked.target, snapshot))
+        }
+    }
+    if !is_written(envelope, args.out) {
+        return EXIT_ERROR
+    }
+    // The envelope has already reported the write that failed.
+    if write_failed {
+        return envelope.exit_code()
+    }
+    let woke = envelope.outcome == .Woke
+    let saving = false
+    for tracked in move watch.tracked {
+        let Tracked { evaluated, polled, target, .. } = tracked
+        if polled is .None || woke && !evaluated {
+            continue
+        }
+        if move polled is .Some(snapshot) {
+            file.put(Entry { forge_id: target.forge_id, url: target.url, snapshot })
+            saving = true
+        }
+    }
+    if saving {
+        file.save() catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("babysit: could not save ${args.snapshot}: ${io_reason(kind)}")
+                return EXIT_ERROR
+            },
+        }
+    }
+    envelope.exit_code()
+}
+
+priv fn reach(now: Time, flag: str, seconds: u64) -> Time fails { UsageError } {
+    let .Some(time) = now.after(seconds) else {
+        fail UsageError { message: "$flag reaches past the latest time the clock can hold" }
+    }
+    time
+}
+
+/// Refuses an `--out` that would write over the snapshot's files or over something not a file,
+/// such as `/dev/null`, which replacing it would delete.
+priv fn check_out(args: Args) needs { std.sys.Fs } fails { UsageError } {
+    let .Some(out) = args.out else { return }
+    if collides(args.snapshot, out) {
+        fail UsageError { message: "--out must not write over the snapshot file, its `.lock`, or its `.tmp`" }
+    }
+    if metadata(out) is .Some(found) && !(found.kind is .File) {
+        fail UsageError { message: "--out must name a file babysit can replace, and $out isn't one" }
+    }
+}
+
+/// Every call the run still has to make: names to resolve, viewers to look up, targets to poll.
+priv struct Watch {
+    /// The first failure of the round, which ends the run unless an event wakes it.
+    failed: Option<Envelope> = .None
+    pending: Vec<Pending>
+    schedule: Schedule
+    /// In the order their names first occur.
+    tracked: Vec<Tracked> = []
+    /// One per host when a rule names `@me`; a host's targets are polled once its viewer is known.
+    viewers: Vec<Viewer> = []
+}
+
+/// When a call may next be made, and how many in a row have failed.
+@derive(Copy)
+priv struct Attempts {
+    failures: u64 = 0
+    next: Time
+}
+
+/// A name not yet resolved to a target.
+priv struct Pending {
+    attempts: Attempts
+    given: str
+    /// Where the name occurs among the targets given.
+    order: u64
+    reference: Reference
+}
+
+/// A target through the run: the baseline the file held for it, then its last evaluated poll.
+priv struct Tracked {
+    attempts: Attempts
+    /// Whether the latest round polled it successfully.
+    evaluated: bool = false
+    /// Where its name first occurs among the targets given.
+    order: u64
+    polled: Option<Snapshot> = .None
+    stored: Option<Snapshot>
+    target: Target
+}
+
+/// The viewer's account id on a host, looked up once.
+priv struct Viewer {
+    attempts: Attempts
+    /// The forge of the first name given on the host.
+    forge: Forge
+    host: str
+    id: Option<str> = .None
+    /// The first name given on the host.
+    name: str
+}
+
+/// A failed call: the kind of call, its host, and the name its failure reports.
+priv struct FailedCall {
+    host: str
+    kind: str
+    name: str
+}
+
+/// The deadline killed a call, and would kill every later one at once.
+@derive(Copy)
+priv struct DeadlinePassed {}
+
+priv fn Watch.new(args: Args, move pending: Vec<Pending>, move schedule: Schedule, now: Time) -> Watch {
+    let viewers: Vec<Viewer> = []
+    let names_me = (args.on.any { rule => rule.names_me() }) || (args.ignore.any { rule => rule.names_me() })
+    if names_me {
+        for name in pending {
+            let host = name.reference.host.clone()
+            if (viewers.any { viewer => viewer.host == host }) {
+                continue
+            }
+            viewers.push(Viewer {
+                attempts: Attempts { next: now },
+                forge: name.reference.forge,
+                host,
+                name: name.given.clone(),
+            })
+        }
+    }
+    Watch { pending, schedule, viewers }
+}
+
+/// Runs round after round until one wakes or fails, the targets meet the conditions, or every
+/// call is due past the deadline.
+priv fn Watch.run(mut w: Watch, args: Args, mut file: SnapshotFile) -> Envelope needs { Machine } fails { std.sys.IoError } {
+    loop {
+        if w.round(args, mut file)? is .Some(ended) {
+            return ended
+        }
+        if w.meets(args.until) {
+            return Envelope { outcome: .Met }
+        }
+        let next = w.next_call()
+        if w.schedule.deadline is .Some(deadline) && next >= deadline {
+            return Envelope { outcome: .TimedOut }
+        }
+        Time.sleep_until(next)
+    }
+}
+
+/// Whether there are conditions and every target's latest poll meets them.
+priv fn Watch.meets(w: Watch, conditions: Vec<Condition>) -> bool {
+    if conditions.is_empty() || !w.pending.is_empty() {
+        return false
+    }
+    w.tracked.all { tracked =>
+        tracked.polled is .Some(snapshot) && met(conditions, Summary.new(tracked.target, snapshot))
+    }
+}
+
+priv fn Watch.next_call(w: Watch) -> Time {
+    let due: Vec<Time> = []
+    for pending in w.pending {
+        due.push(w.schedule.due(pending.reference.host, pending.attempts.next))
+    }
+    for viewer in w.viewers {
+        if viewer.id.is_none() {
+            due.push(w.schedule.due(viewer.host, viewer.attempts.next))
+        }
+    }
+    for tracked in w.tracked {
+        if w.is_pollable(tracked.target.host) {
+            due.push(w.schedule.due(tracked.target.host, tracked.attempts.next))
+        }
+    }
+    let next = due[0]
+    for time in due {
+        next = std.num.min(next, time)
+    }
+    next
+}
+
+/// Makes each call that is due, saving a first baseline at once; returns the round's wake or
+/// failure.
+priv fn Watch.round(mut w: Watch, args: Args, mut file: SnapshotFile) -> Option<Envelope> needs { Machine } fails { std.sys.IoError } {
+    try {
+        w.resolve_due(args.until, mut file)?
+        w.look_up_due()?
+    } catch {
+        DeadlinePassed {} => return .Some(Envelope { outcome: .TimedOut }),
+    }
+    let unruled: Unruled = if args.until.is_empty() { .Every } else { .Nothing }
+    let events: Vec<SeenEvent> = []
+    for at in 0..w.tracked.len() {
+        w.tracked[at].evaluated = false
+    }
+    for at in 0..w.tracked.len() {
+        let host = w.tracked[at].target.host.clone()
+        if !w.is_pollable(host) || w.schedule.due(host, w.tracked[at].attempts.next) > Time.now() {
+            continue
+        }
+        let polled = try poll_target(w.tracked[at].target, w.schedule.call_deadline)
+        let now = Time.now()
+        let (poll, hints) = match move polled {
+            .Ok(answer) => answer,
+            .Err(failure) => {
+                let call = FailedCall { host, kind: "poll", name: w.tracked[at].target.url.clone() }
+                w.tracked[at].attempts = w.settle(w.tracked[at].attempts, call, failure, now) catch {
+                    DeadlinePassed {} => {
+                        w.failed = .Some(Envelope { outcome: .TimedOut })
+                        break
+                    },
+                }
+                continue
+            },
+        }
+        w.tracked[at].attempts = Attempts { next: now.plus(w.schedule.spacing(hints)) }
+        w.schedule.polled(host, hints, now)
+        w.tracked[at].evaluated = true
+        let baseline = w.tracked[at].polled.take()
+        if baseline.is_none() {
+            baseline = w.tracked[at].stored.take()
+        }
+        let .Some(baseline) = move baseline else {
+            let first = Snapshot.first(move poll, now)
+            let target = w.tracked[at].target.clone()
+            file.put(Entry { forge_id: target.forge_id, url: target.url, snapshot: first.clone() })
+            w.tracked[at].polled = .Some(first)
+            file.save()?
+            continue
+        }
+        let (seen, next) = diff(baseline, move poll, now)
+        w.tracked[at].polled = .Some(next)
+        let me = w.viewer_id(host)
+        let observed_at = Time.now().rfc3339()
+        for event in move seen {
+            if !wakes(args.on, args.ignore, unruled, event, me) {
+                continue
+            }
+            events.push(observed(move event, w.tracked[at].target.url, observed_at, args.brief))
+        }
+    }
+    if events.is_empty() {
+        return w.failed.take()
+    }
+    .Some(Envelope { outcome: .Woke, events })
+}
+
+/// The event as printed, its body shortened where the run is `brief`.
+priv fn observed(move event: Event, target: str, observed_at: str, brief: bool) -> SeenEvent {
+    let truncated = false
+    if brief && event.detail.body() is .Some(body) {
+        let (short, cut_short) = shortened(body)
+        event.detail = event.detail.clone().with_body(move short)
+        truncated = cut_short
+    }
+    SeenEvent { seen: event, target: target.clone(), observed_at: observed_at.clone(), truncated }
+}
+
+/// Resolves each pending name that is due, tracking a new target in first-occurrence order.
+priv fn Watch.resolve_due(mut w: Watch, conditions: Vec<Condition>, mut file: SnapshotFile) needs { Machine } fails { DeadlinePassed } {
+    let at: u64 = 0
+    while at < w.pending.len() {
+        let host = w.pending[at].reference.host.clone()
+        if w.schedule.due(host, w.pending[at].attempts.next) > Time.now() {
+            at += 1
+            continue
+        }
+        let resolved = try resolve_reference(w.pending[at].reference, w.schedule.call_deadline)
+        let now = Time.now()
+        let (target, hints) = match move resolved {
+            .Ok(answer) => answer,
+            .Err(failure) => {
+                let call = FailedCall { host, kind: "resolve", name: w.pending[at].given.clone() }
+                w.pending[at].attempts = w.settle(w.pending[at].attempts, call, failure, now)?
+                at += 1
+                continue
+            },
+        }
+        w.schedule.answered(host, hints, now)
+        let .Some(pending) = w.pending.try_remove(at) else { continue }
+        check_host(pending.given, pending.reference, target) catch {
+            failure => {
+                w.end(Envelope.from_failure(failure, pending.given))
+                continue
+            },
+        }
+        if !fit(conditions, target.kind) {
+            w.end(unfit(target))
+            continue
+        }
+        w.track(mut file, target, pending.order, now)
+    }
+}
+
+/// Looks up each host's viewer that is due.
+priv fn Watch.look_up_due(mut w: Watch) needs { Machine } fails { DeadlinePassed } {
+    for at in 0..w.viewers.len() {
+        let host = w.viewers[at].host.clone()
+        if w.viewers[at].id.is_some() || w.schedule.due(host, w.viewers[at].attempts.next) > Time.now() {
+            continue
+        }
+        let looked_up = try look_up_viewer(w.viewers[at].forge, host, w.schedule.call_deadline)
+        let now = Time.now()
+        match move looked_up {
+            .Ok(answer) => {
+                w.schedule.answered(host, answer.1, now)
+                w.viewers[at].id = .Some(answer.0)
+            },
+            .Err(failure) => {
+                let name = w.viewers[at].name.clone()
+                if w.tracked.find_index({ tracked => tracked.target.host == host }) is .Some(known) {
+                    name = w.tracked[known].target.url.clone()
+                }
+                let call = FailedCall { host, kind: "viewer lookup", name }
+                w.viewers[at].attempts = w.settle(w.viewers[at].attempts, call, failure, now)?
+            },
+        }
+    }
+}
+
+/// Tracks `target` from the name at `order`, or moves an earlier-resolved one up to it.
+priv fn Watch.track(mut w: Watch, mut file: SnapshotFile, target: Target, order: u64, now: Time) {
+    if w.tracked.find_index({ tracked => tracked.target.url == target.url }) is .Some(known) {
+        w.tracked[known].order = std.num.min(w.tracked[known].order, order)
+    } else {
+        w.tracked.push(Tracked {
+            attempts: Attempts { next: now },
+            order,
+            stored: file.baseline(target),
+            target: target.clone(),
+        })
+    }
+    w.tracked.sort_by { a, b => a.order.cmp(b.order) }
+}
+
+/// Whether `host`'s targets may be polled: its viewer is known, or no rule needs one.
+priv fn Watch.is_pollable(w: Watch, host: str) -> bool {
+    !(w.viewers.any { viewer => viewer.host == host && viewer.id.is_none() })
+}
+
+priv fn Watch.viewer_id(w: Watch, host: str) -> Option<str> {
+    for viewer in w.viewers {
+        if viewer.host == host {
+            return viewer.id.clone()
+        }
+    }
+    .None
+}
+
+/// Records what ends the run, unless the round already has.
+priv fn Watch.end(mut w: Watch, move envelope: Envelope) {
+    if w.failed.is_none() {
+        w.failed = .Some(envelope)
+    }
+}
+
+/// Records `call` failing at `now`: a rate limit cools its host down, a transient failure is
+/// retried until the give-up count, and anything else ends the run.
+priv fn Watch.settle(mut w: Watch, attempts: Attempts, call: FailedCall, failure: Failure, now: Time) -> Attempts needs { std.sys.Stdio } fails { DeadlinePassed } {
+    match failure {
+        .TimedOut => fail DeadlinePassed {},
+        .RateLimited { hints, .. } => {
+            w.schedule.rate_limited(call.host, hints, now)
+            attempts
+        },
+        .Transient { hints, message, .. } if attempts.failures + 1 < w.schedule.give_up_after => {
+            let wait = w.schedule.spacing(hints)
+            std.sys.Stdio.eprintln("babysit: ${call.kind} failed for ${call.name}, retrying in ${wait}s: $message")
+            Attempts { failures: attempts.failures + 1, next: now.plus(wait) }
+        },
+        _ => {
+            w.end(Envelope.from_failure(failure, call.name))
+            attempts
+        },
+    }
+}
+
+priv fn resolve_reference(reference: Reference, deadline: Option<Time>) -> (Target, Hints) needs { Commands } fails { Failure } {
+    match reference.locus {
+        .SlackThread { channel, ts } => (Slack.resolve(reference.host, channel, ts), Hints {}),
+        .Numbered { kind, number, project } if reference.forge == .GitHub => {
+            GitHub.resolve(reference.host, kind, number, project, deadline)?
+        },
+        .Numbered { kind, number, project } => GitLab.resolve(reference, kind, number, project, deadline)?,
+    }
+}
+
+priv fn poll_target(target: Target, deadline: Option<Time>) -> (Poll, Hints) needs { Commands } fails { Failure } {
+    match target.forge {
+        .GitHub => GitHub.poll(target, deadline)?,
+        .GitLab => GitLab.poll(target, deadline)?,
+        .Slack => Slack.poll(target, deadline)?,
+    }
+}
+
+priv fn look_up_viewer(forge: Forge, host: str, deadline: Option<Time>) -> (str, Hints) needs { Commands } fails { Failure } {
+    match forge {
+        .GitHub => GitHub.viewer(host, deadline)?,
+        .GitLab => GitLab.viewer(host, deadline)?,
+        .Slack => Slack.viewer(host, deadline)?,
+    }
+}
+
+/// When each host may next be called, and how a target's polls are spaced.
+priv struct Schedule {
+    call_deadline: Option<Time>
+    deadline: Option<Time>
+    give_up_after: u64
+    hosts: Map<str, Cooldown>
+    interval: u64
+    /// `--timeout 0`: one round, its calls held for nothing.
+    once: bool
+}
+
+/// A host's rate-limit standing since its last successful poll.
+@derive(Copy)
+priv struct Cooldown {
+    /// Consecutive rate limits that named no wait, or one of zero.
+    backoffs: u64 = 0
+    until: Option<Time> = .None
+}
+
+priv fn Schedule.new(args: Args, deadline: Option<Time>) -> Schedule {
+    let once = args.timeout == .Some(0)
+    Schedule {
+        // `--timeout 0` polls once, so its already-passed deadline must not kill that poll.
+        call_deadline: if once { .None } else { deadline },
+        deadline,
+        give_up_after: if once { 1 } else { GIVE_UP_AFTER },
+        hosts: Map.new(),
+        interval: args.interval,
+        once,
+    }
+}
+
+/// The later of `next` and the end of `host`'s cooldown.
+priv fn Schedule.due(s: Schedule, host: str, next: Time) -> Time {
+    larger(s.cooldown(host).until, .Some(next)) ?? next
+}
+
+priv fn Schedule.cooldown(s: Schedule, host: str) -> Cooldown {
+    s.hosts.get_cloned(host) ?? Cooldown {}
+}
+
+/// The interval, stretched to whatever the forge asked for.
+priv fn Schedule.spacing(s: Schedule, hints: Hints) -> u64 {
+    std.num.max(s.interval, std.num.max(hints.poll_interval ?? 0, hints.retry_after ?? 0))
+}
+
+/// Records a complete successful poll at `now`: the backoff restarts, and a spent quota holds
+/// the host until its refill, unless `once`.
+priv fn Schedule.polled(mut s: Schedule, host: str, hints: Hints, now: Time) needs { std.sys.Stdio } {
+    let until: Option<Time> = if s.once { s.cooldown(host).until } else { refill(hints, now) }
+    s.hosts.insert(host.clone(), Cooldown { until })
+    if !s.once {
+        notify_wait(host, until)
+    }
+}
+
+/// Holds `host` after a successful startup call at `now` for its `retry-after` and spent quota,
+/// unless `once`.
+priv fn Schedule.answered(mut s: Schedule, host: str, hints: Hints, now: Time) needs { std.sys.Stdio } {
+    if s.once {
+        return
+    }
+    let reset = refill(hints, now)
+    let held: Option<Time> = if hints.retry_after is .Some(after) { .Some(now.plus(after)) } else { .None }
+    let backoffs = s.cooldown(host).backoffs
+    s.hosts.insert(host.clone(), Cooldown { backoffs, until: larger(held, reset) })
+    notify_wait(host, reset)
+}
+
+/// Holds the host for a `retry-after` above zero, until the quota resets, or for a doubling
+/// backoff; `once` holds nothing.
+priv fn Schedule.rate_limited(mut s: Schedule, host: str, hints: Hints, now: Time) needs { std.sys.Stdio } {
+    if s.once {
+        return
+    }
+    let backoffs = s.cooldown(host).backoffs
+    let named = refill(hints, now)
+    if hints.retry_after is .Some(after) && after > 0 {
+        named = .Some(now.plus(after))
+    }
+    if named.is_none() {
+        let wait = RATE_LIMIT_WAIT_SECONDS
+        for _ in 0..backoffs {
+            wait = std.num.min(wait * 2, RATE_LIMIT_WAIT_MAX_SECONDS)
+        }
+        backoffs += 1
+        named = .Some(now.plus(wait))
+    }
+    s.hosts.insert(host.clone(), Cooldown { backoffs, until: named })
+    notify_wait(host, named)
+}
+
+/// When a spent quota refills, if that is still to come.
+priv fn refill(hints: Hints, now: Time) -> Option<Time> {
+    if hints.reset is .Some(reset) && reset > now { hints.reset } else { .None }
+}
+
+priv fn notify_wait(host: str, until: Option<Time>) needs { std.sys.Stdio } {
+    if until is .Some(end) {
+        std.sys.Stdio.eprintln("babysit: rate limited on $host, waiting until ${end.rfc3339()}")
+    }
+}
+
+priv fn unfit(target: Target) -> Envelope {
+    Envelope.failed(RunError {
+        kind: .ConditionUnfit,
+        forge: .None,
+        target: .Some(target.url.clone()),
+        message: "${target.url} can't meet any condition: every condition tests a field its summary doesn't carry",
+    })
+}
+
+/// Deletes the snapshot file at `path`, touching no forge.
+pub fn forget(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { UsageError } {
+    forget_snapshot_file(path) catch {
+        error => return print(snapshot_file_failure(path, error)?, .None),
+    }
+    EXIT_FORGOTTEN
+}
+
+priv fn snapshot_file_failure(path: str, error: SnapshotFileError) -> Envelope fails { UsageError } {
+    match error {
+        .Unreadable(message) => fail UsageError { message: message.clone() },
+        .LockHeld => local_failure(.LockHeld, "$path is locked by another babysit run"),
+        .Io(kind) => local_failure(.SnapshotIo, "$path: ${io_reason(kind)}"),
+    }
+}
+
+priv fn local_failure(kind: ErrorKind, message: str) -> Envelope {
+    Envelope.failed(RunError { kind, forge: .None, target: .None, message: message.clone() })
+}
+
+priv fn unresolved(given: str, error: LocateError) -> Envelope fails { UsageError } {
+    match error {
+        .Fatal { forge, kind, message } => Envelope.failed(RunError {
+            kind,
+            forge,
+            target: .Some(given.clone()),
+            message: message.clone(),
+        }),
+        .TimedOut => Envelope { outcome: .TimedOut },
+        .Usage(message) => fail UsageError { message: message.clone() },
+    }
+}
+
+/// Writes the envelope, returning the run's exit code.
+priv fn print(envelope: Envelope, out: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if is_written(envelope, out) { envelope.exit_code() } else { EXIT_ERROR }
+}
+
+/// Whether the envelope was written, to `out` whole or to stdout; a failed `--out` notes why on
+/// stderr, while a failed stdout has nowhere better to say so.
+priv fn is_written(envelope: Envelope, out: Option<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let json = envelope.to_json()
+    let .Some(path) = out else {
+        return (try std.sys.Stdio.write_out_no_sigpipe(json)).is_ok()
+    }
+    replace_file(path, json) catch {
+        std.sys.IoError { kind, .. } => {
+            // An earlier run's envelope never stands in for this one's.
+            let _ = try remove_if_present(path)
+            std.sys.Stdio.eprintln("babysit: could not write $path: ${io_reason(kind)}")
+            return false
+        },
+    }
+    true
+}

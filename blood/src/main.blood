@@ -1,0 +1,24 @@
+namespace babysit
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let given: Vec<str> = []
+    while std.sys.Env.arg(given.len()) is .Some(word) {
+        given.push(word)
+    }
+    let command = Command.parse(given) catch {
+        error => return report_usage(error),
+    }
+    match command {
+        .Forget { snapshot } => forget(snapshot) catch {
+            UsageError { message } => report_usage(with_usage(message, true)),
+        },
+        .Show(text) => {
+            // Piping help into a pager that quits early is no failure.
+            let _ = try std.sys.Stdio.write_out_no_sigpipe(text)
+            0
+        },
+        .Watch(args) => run(args) catch {
+            UsageError { message } => report_usage(with_usage(message, false)),
+        },
+    }
+}

@@ -1,0 +1,34 @@
+namespace babysit
+
+pub const HELP: str = r#"Block until a pull request, merge request, issue, GitLab job or pipeline, or Slack thread does something an agent should act on
+
+Usage: babysit [OPTIONS] --snapshot <PATH> <TARGET>...
+       babysit <COMMAND>
+
+Commands:
+  forget  Delete a snapshot file, keeping its `.lock`, so the next run records a fresh baseline
+
+Arguments:
+  <TARGET>...  The pull requests, merge requests, issues, GitLab jobs and pipelines, and Slack threads to watch, each as its web URL or permalink, or inside a checkout as `#<number>` or GitLab's `!<number>`
+
+Options:
+      --on <RULE>            Wake only on events matching at least one such rule, such as `'thread.* actor=@human'`; repeatable. With none, every event wakes, unless there is an `--until`
+      --ignore <RULE>        Never wake on an event matching this rule, even one an `--on` rule matches; repeatable
+      --until <CONDITION>    End the run once every target's current state meets at least one such condition, such as `'colour=green,red,amber'`, the first poll included; repeatable. With no `--on`, no event wakes the run
+      --snapshot <PATH>      The file that keeps what babysit has seen between runs
+      --out <FILE>           Write the envelope to this file, replaced whole, instead of to stdout
+      --interval <DURATION>  Time between polls of each target, such as `30s`, `10m`, or `1h`; longer than zero [default: 30s]
+      --timeout <DURATION>   Wall-clock cap on the run; `0` polls each target once
+      --brief                Print each body without HTML comments, with its whitespace collapsed, and cut to 200 characters
+  -h, --help                 Print help
+  -V, --version              Print version
+"#
+
+pub const FORGET_HELP: str = r#"Delete a snapshot file, keeping its `.lock`, so the next run records a fresh baseline
+
+Usage: babysit forget --snapshot <PATH>
+
+Options:
+      --snapshot <PATH>  The snapshot file to delete
+  -h, --help             Print help
+"#

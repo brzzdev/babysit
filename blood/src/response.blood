@@ -1,0 +1,60 @@
+namespace babysit
+
+priv struct Header {
+    name: str
+    value: str
+}
+
+/// One HTTP reply as `gh api -i` prints it: a status line, headers, a blank line, then the body.
+pub struct Response {
+    pub body: str
+    priv headers: Vec<Header>
+    pub status: u16
+}
+
+pub fn Response.is_success(r: Response) -> bool {
+    r.status >= 200 && r.status < 300
+}
+
+/// The header `name` as whole seconds, which `u32` keeps from overflowing the clock.
+pub fn Response.seconds(r: Response, name: str) -> Option<u64> {
+    let value = r.header(name)?
+    if !is_digits(value) {
+        return .None
+    }
+    let seconds = std.num.parse_u32(value) catch { Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(seconds.to_u64())
+}
+
+/// The first value of the header `name`, matched case-insensitively.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    for header in r.headers {
+        if std.text.eq_ignore_ascii_case(header.name, name) {
+            return .Some(header.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Response.parse(stdout: str) -> Option<Response> {
+    let end = stdout.find("\n") catch { NotFound { .. } => return .None }
+    let status_line = std.text.split(stdout[0..end].clone(), " ")
+    if status_line.len() < 2 {
+        return .None
+    }
+    let status = std.num.parse_u16(status_line[1]) catch { Malformed { .. } | std.Overflow { .. } => return .None }
+    let headers: Vec<Header> = []
+    let at = end + 1
+    while at < stdout.len() {
+        let next = stdout.find_from("\n", at) catch { NotFound { .. } => stdout.len() - 1 }
+        let line = std.text.trim_matches(stdout[at..next + 1].clone(), "\r\n")
+        at = next + 1
+        if line.is_empty() {
+            return .Some(Response { body: stdout[at..].clone(), headers, status })
+        }
+        if cut(line, ":") is .Some(pair) {
+            headers.push(Header { name: pair.0.clone(), value: pair.1.trim() })
+        }
+    }
+    .None
+}

@@ -1,0 +1,241 @@
+namespace babysit
+
+const SLACK_AUTH_ERRORS: [str; 12] = [
+    "access_denied",
+    "account_inactive",
+    "ekm_access_denied",
+    "enterprise_is_restricted",
+    "invalid_auth",
+    "missing_scope",
+    "no_permission",
+    "not_allowed_token_type",
+    "not_authed",
+    "team_access_not_granted",
+    "token_expired",
+    "token_revoked",
+]
+/// What curl exits with when it can't start a call, as for an option older than it is.
+const CURL_FAILED_INIT: i32 = 2
+/// curl's flags for every call. curl reads the token from the environment itself, so it never
+/// appears among any process's arguments, and `--disable`, which must come first, keeps a
+/// `.curlrc` from adding `verbose` and printing the token to stderr.
+const CURL_FLAGS: [str; 10] = [
+    "--disable",
+    "--silent",
+    "--show-error",
+    "--include",
+    "--suppress-connect-headers",
+    "--get",
+    "--variable",
+    "%BABYSIT_SLACK_TOKEN",
+    "--expand-header",
+    "Authorization: Bearer {{BABYSIT_SLACK_TOKEN}}",
+]
+const SLACK_NOT_FOUND_ERRORS: [str; 2] = ["channel_not_found", "thread_not_found"]
+/// The most messages `conversations.replies` returns in one page.
+const SLACK_PAGE_LIMIT: str = "1000"
+const STATUS_OK: u16 = 200
+/// What Slack leaves of a deleted parent that still has replies.
+const SUBTYPE_TOMBSTONE: str = "tombstone"
+const TOKEN_VARIABLE: str = "BABYSIT_SLACK_TOKEN"
+
+pub fn Slack.resolve(host: str, channel: str, ts: str) -> Target {
+    Target {
+        forge: .Slack,
+        forge_id: "$channel/$ts",
+        host: host.clone(),
+        kind: .Issue,
+        url: Slack.permalink(host, channel, ts),
+    }
+}
+
+/// Fetches the whole thread, page after page; any page failing fails the poll.
+pub fn Slack.poll(target: Target, deadline: Option<Time>) -> (Poll, Hints) needs { Commands } fails { Failure } {
+    let (channel, parent) = cut(target.forge_id, "/") ?? ("", "")
+    let hints = Hints {}
+    let comments: Vec<Comment> = []
+    let first_page = true
+    let cursor = ""
+    loop {
+        let parameters: Vec<str> = ["channel=$channel", "ts=$parent", "limit=$SLACK_PAGE_LIMIT"]
+        if !cursor.is_empty() {
+            parameters.push("cursor=$cursor")
+        }
+        let (page, pacing) = Slack.call<Slack.Replies>(target.host, "conversations.replies", parameters, deadline) catch {
+            failure => fail Failure.paced(move failure, hints),
+        }
+        hints = hints.merge(pacing)
+        let Slack.Replies { messages, response_metadata } = page
+        for message in move messages {
+            // Every page repeats the parent.
+            let repeated = !first_page && message.ts == parent
+            if !repeated && message.subtype != .Some(SUBTYPE_TOMBSTONE) {
+                comments.push(Slack.comment(target, channel, parent, move message))
+            }
+        }
+        first_page = false
+        cursor = if response_metadata is .Some(metadata) { metadata.next_cursor.clone() ?? "" } else { "" }
+        if cursor.is_empty() {
+            break
+        }
+    }
+    (Poll { comments, state: .Open, url: target.url.clone() }, hints)
+}
+
+pub fn Slack.viewer(host: str, deadline: Option<Time>) -> (str, Hints) needs { Commands } fails { Failure } {
+    let (identity, hints) = Slack.call<Slack.Identity>(host, "auth.test", [], deadline)?
+    (identity.user_id.clone(), hints)
+}
+
+/// The decoded reply to a Web API `method` and its pacing, or the failure.
+priv fn Slack.call<T: std.Json>(host: str, method: str, parameters: Vec<str>, deadline: Option<Time>) -> (T, Hints) needs { Commands } fails { Failure } {
+    if (std.sys.Env.var(TOKEN_VARIABLE) ?? "").is_empty() {
+        fail Slack.fatal(.Auth, "$TOKEN_VARIABLE is not set; export a Slack user token (xoxp-) with the channels:history, groups:history, im:history, and mpim:history scopes")
+    }
+    let args: Vec<str> = []
+    for flag in CURL_FLAGS {
+        args.push(flag.clone())
+    }
+    for parameter in parameters {
+        args.push("--data-urlencode")
+        args.push(parameter.clone())
+    }
+    args.push("https://$host/api/$method")
+    let output = run_cli(.Slack, "curl", args, deadline)?
+    let reason = output.stderr.trim()
+    if output.code == .Some(CURL_FAILED_INIT) {
+        fail Slack.fatal(.CliMissing, "curl couldn't start the call; babysit needs curl 8.3 or later: $reason")
+    }
+    if output.code != .Some(0) {
+        fail Slack.transient("curl failed: $reason")
+    }
+    let .Some(response) = Response.parse(output.stdout) else {
+        fail Slack.transient("curl printed no HTTP reply: $reason")
+    }
+    let hints = Hints { retry_after: response.seconds("retry-after") }
+    if response.status == STATUS_TOO_MANY_REQUESTS {
+        fail .RateLimited { forge: .Slack, hints }
+    }
+    if response.status != STATUS_OK {
+        fail Failure.paced(Slack.transient("HTTP ${response.status}"), hints)
+    }
+    let status: Slack.Status = Slack.decode(response.body, hints)?
+    if !status.ok {
+        fail Slack.refused(status.error ?? "", hints)
+    }
+    let data: T = Slack.decode(response.body, hints)?
+    (data, hints)
+}
+
+priv fn Slack.decode<T: std.Json>(body: str, hints: Hints) -> T fails { Failure } {
+    std.json.decode(body) catch {
+        bad => fail Failure.paced(Slack.transient("unreadable reply from Slack: ${bad.format()}"), hints),
+    }
+}
+
+/// The thread's parent or a reply as a comment outside any thread, replying under the parent.
+priv fn Slack.comment(target: Target, channel: str, parent: str, move message: Slack.Message) -> Comment {
+    let Slack.Message { bot_id, edited, subtype: _, text, ts, user } = message
+    let url = target.url.clone()
+    if ts != parent {
+        url = "${Slack.permalink(target.host, channel, ts)}?thread_ts=$parent&cid=$channel"
+    }
+    let poster = if user.is_some() { user } else { bot_id.clone() }
+    // A Slack id is also its account's login.
+    let actor: Option<Account> = .None
+    if poster is .Some(id) {
+        actor = .Some(Account { bot: .Some(bot_id.is_some()), id: .Some(id.clone()), login: id.clone() })
+    }
+    let edited_at: Option<str> = .None
+    if edited is .Some(edited) && edited.ts is .Some(at) {
+        edited_at = .Some(Slack.time(at))
+    }
+    Comment {
+        actor: actor.clone(),
+        at: Slack.time(ts),
+        body: text,
+        edited_at,
+        // Only the account that posted a Slack message can edit it.
+        editor: actor,
+        id: ts,
+        reply_to: .Some(parent.clone()),
+        review_id: .None,
+        url,
+    }
+}
+
+priv fn Slack.permalink(host: str, channel: str, ts: str) -> str {
+    "https://$host/archives/$channel/p${ts.replace(".", "")}"
+}
+
+/// A message `ts` as RFC 3339, to the second.
+priv fn Slack.time(ts: str) -> str {
+    let digits = if cut(ts, ".") is .Some(parts) { parts.0.clone() } else { ts.clone() }
+    let seconds = std.num.parse_u64(digits) catch { Malformed { .. } | std.Overflow { .. } => return ts.clone() }
+    Time.from_unix(seconds).rfc3339()
+}
+
+/// The failure a Web API `error` names.
+priv fn Slack.refused(error: str, hints: Hints) -> Failure {
+    if error == "ratelimited" {
+        return .RateLimited { forge: .Slack, hints }
+    }
+    if (SLACK_AUTH_ERRORS.any { known => known == error }) {
+        return Slack.fatal(.Auth, "Slack refused the token in $TOKEN_VARIABLE: $error")
+    }
+    if (SLACK_NOT_FOUND_ERRORS.any { known => known == error }) {
+        return Slack.fatal(.TargetNotFound, "not found or not visible to $TOKEN_VARIABLE's user: $error")
+    }
+    let message = "Slack answered $error"
+    if error == "invalid_arguments" {
+        return Slack.fatal(.PollFailed, message)
+    }
+    Failure.paced(Slack.transient(message), hints)
+}
+
+priv fn Slack.transient(message: str) -> Failure {
+    Failure.transient(.Slack, message)
+}
+
+priv fn Slack.fatal(kind: ErrorKind, message: str) -> Failure {
+    Failure.fatal(.Slack, kind, message)
+}
+
+/// Whether a Web API call succeeded, which HTTP 200 alone doesn't say.
+@derive(std.Json)
+priv struct Slack.Status {
+    error: Option<str>
+    ok: bool
+}
+
+@derive(std.Json)
+priv struct Slack.Identity {
+    user_id: str
+}
+
+@derive(std.Json)
+priv struct Slack.Replies {
+    messages: Vec<Slack.Message>
+    response_metadata: Option<Slack.Metadata>
+}
+
+@derive(std.Json)
+priv struct Slack.Metadata {
+    /// Empty, null, or absent on the last page.
+    next_cursor: Option<str>
+}
+
+@derive(std.Json)
+priv struct Slack.Message {
+    bot_id: Option<str>
+    edited: Option<Slack.Edited>
+    subtype: Option<str>
+    text: str = ""
+    ts: str
+    user: Option<str>
+}
+
+@derive(std.Json)
+priv struct Slack.Edited {
+    ts: Option<str>
+}

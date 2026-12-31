@@ -1,0 +1,436 @@
+namespace babysit
+
+const ABSENT_AFTER_MINUTES: u64 = 15
+
+pub struct Event {
+    pub detail: Detail
+    pub url: str
+    pub at: Option<str> = .None
+    pub actor: Option<Account> = .None
+    pub subject: Option<Account> = .None
+}
+
+/// Variants are in kind order, so the derived `Ord` sorts by kind, then by the leading id.
+@derive(Eq, Ord)
+pub enum Detail {
+    CiAbsent { head_sha: str, minutes: u64 }
+    CiFinished(CiReport)
+    CiSettled(CiReport)
+    CommentCreated { comment_id: str, body: str, reply_to: Option<str> }
+    CommentEdited { comment_id: str, body: str, thread_id: Option<str>, reply_to: Option<str> }
+    HeadPushed { old_sha: str, new_sha: str }
+    MergeBehind
+    MergeConflicted
+    ReviewSubmitted { review_id: Option<str>, state: ReviewState, body: str }
+    ReviewWithdrawn { review_id: Option<str> }
+    StateClosed
+    StateMerged
+    StateReopened
+    ThreadOpened {
+        thread_id: str
+        comment_id: str
+        reply_to: str
+        body: str
+        position: Option<Position>
+        review_id: Option<str>
+    }
+    ThreadReplied { thread_id: str, comment_id: str, reply_to: str, body: str, review_id: Option<str> }
+    ThreadResolved { thread_id: str, reply_to: str }
+    ThreadUnresolved { thread_id: str, reply_to: str }
+}
+
+/// `checks` are the deciding checks that failed or wait, and `warnings` the others that failed.
+@derive(Eq, Ord, std.Json)
+pub struct CiReport {
+    pub colour: Colour
+    pub head_sha: str
+    pub checks: Vec<CheckReport>
+    pub warnings: Vec<CheckReport>
+}
+
+@derive(Eq, Ord, std.Json)
+pub struct CheckReport {
+    pub name: str
+    pub conclusion: str
+    pub url: Option<str>
+    @std.Json(omit_empty)
+    pub job_id: Option<str>
+}
+
+pub fn Detail.body(d: Detail) -> Option<str> {
+    match d {
+        .CommentCreated { body, .. }
+        | .CommentEdited { body, .. }
+        | .ReviewSubmitted { body, .. }
+        | .ThreadOpened { body, .. }
+        | .ThreadReplied { body, .. } => .Some(body.clone()),
+        _ => .None,
+    }
+}
+
+/// `d` with `body` in place of its own, where it has one.
+pub fn Detail.with_body(move d: Detail, move body: str) -> Detail {
+    match move d {
+        .CommentCreated { comment_id, body: _, reply_to } => .CommentCreated { comment_id, body, reply_to },
+        .CommentEdited { comment_id, body: _, thread_id, reply_to } => {
+            .CommentEdited { comment_id, body, thread_id, reply_to }
+        },
+        .ReviewSubmitted { review_id, state, body: _ } => .ReviewSubmitted { review_id, state, body },
+        .ThreadOpened { thread_id, comment_id, reply_to, body: _, position, review_id } => {
+            .ThreadOpened { thread_id, comment_id, reply_to, body, position, review_id }
+        },
+        .ThreadReplied { thread_id, comment_id, reply_to, body: _, review_id } => {
+            .ThreadReplied { thread_id, comment_id, reply_to, body, review_id }
+        },
+        other => other,
+    }
+}
+
+/// The kind as printed.
+pub fn Detail.kind(d: Detail) -> str {
+    match d {
+        .CiAbsent { .. } => "ci.absent",
+        .CiFinished(_) => "ci.finished",
+        .CiSettled(_) => "ci.settled",
+        .CommentCreated { .. } => "comment.created",
+        .CommentEdited { .. } => "comment.edited",
+        .HeadPushed { .. } => "head.pushed",
+        .MergeBehind => "merge.behind",
+        .MergeConflicted => "merge.conflicted",
+        .ReviewSubmitted { .. } => "review.submitted",
+        .ReviewWithdrawn { .. } => "review.withdrawn",
+        .StateClosed => "state.closed",
+        .StateMerged => "state.merged",
+        .StateReopened => "state.reopened",
+        .ThreadOpened { .. } => "thread.opened",
+        .ThreadReplied { .. } => "thread.replied",
+        .ThreadResolved { .. } => "thread.resolved",
+        .ThreadUnresolved { .. } => "thread.unresolved",
+    }
+}
+
+/// Red on the first deciding failure; green or amber only once every deciding check settles.
+priv fn colour_of(ci: Ci) -> Option<Colour> {
+    let deciding = false
+    let pending = false
+    let waiting = false
+    for check in ci.checks {
+        if !check.deciding {
+            continue
+        }
+        deciding = true
+        match check.assessment {
+            .Failed => return .Some(.Red),
+            .Passed => {},
+            .Pending => { pending = true },
+            .Waiting => { waiting = true },
+        }
+    }
+    if !deciding || pending {
+        return .None
+    }
+    if waiting {
+        return .Some(.Amber)
+    }
+    if ci.required_known { .Some(.Green) } else { .None }
+}
+
+/// Pending checks count whether or not they decide.
+priv fn is_red_unfinished(ci: Ci) -> bool {
+    colour_of(ci) == .Some(.Red) && ci.checks.any { check => check.assessment == .Pending }
+}
+
+/// A first poll, made at `now`, as baseline: its colour, and an open target's mergeability,
+/// count as reported, and a head with no check starts its absence clock.
+pub fn Snapshot.first(move poll: Poll, now: Time) -> Snapshot {
+    let merge: Option<Merge> = if poll.state == .Open { poll.merge } else { .None }
+    let reported = Reported {
+        absence: absence_after(poll, .None, now).0,
+        colour: if poll.ci is .Some(ci) { colour_of(ci) } else { .None },
+        merge,
+        merge_head: if merge.is_some() { poll.head.clone() } else { .None },
+        red_unfinished: poll.ci is .Some(ci) && is_red_unfinished(ci),
+    }
+    Snapshot { poll, reported }
+}
+
+/// The events between `baseline` and `poll`, made at `now`, in report order, and the snapshot
+/// that follows.
+pub fn diff(baseline: Snapshot, move poll: Poll, now: Time) -> (Vec<Event>, Snapshot) {
+    let events = comment_events(baseline.poll, poll)
+    review_events(baseline.poll, poll, mut events)
+    for thread in poll.threads {
+        let was_resolved = baseline.poll.threads.any { seen => seen.id == thread.id && seen.resolved }
+        if thread.resolved != was_resolved {
+            events.push(resolution(thread))
+        }
+    }
+    // A new head starts uncoloured and unwatched, so returning to an earlier one settles it again.
+    let previous = baseline.reported.colour
+    let watched = baseline.reported.absence
+    if baseline.poll.head is .Some(old_sha) && poll.head is .Some(new_sha) && old_sha != new_sha {
+        events.push(on_target(poll, .HeadPushed { old_sha: old_sha.clone(), new_sha: new_sha.clone() }))
+        previous = .None
+        watched = .None
+    }
+    let (absence, ci_absent) = absence_after(poll, watched, now)
+    if ci_absent is .Some(event) {
+        events.push(event.clone())
+    }
+    // Unsettled CI keeps no colour, so settling again after a re-run is reported again.
+    let colour: Option<Colour> = if poll.ci is .Some(ci) { colour_of(ci) } else { .None }
+    let red_unfinished = poll.ci is .Some(ci) && is_red_unfinished(ci)
+    if poll.ci is .Some(ci) && poll.head is .Some(head) && colour is .Some(settled) {
+        if previous != colour {
+            events.push(on_target(poll, .CiSettled(ci_report(head, ci, settled))))
+        } else if baseline.reported.red_unfinished && !red_unfinished {
+            events.push(on_target(poll, .CiFinished(ci_report(head, ci, settled))))
+        }
+    }
+    if poll.state != baseline.poll.state {
+        events.push(state_changed(poll))
+    }
+    // Only an open target's mergeability is news, so a merge reports nothing but itself.
+    let merge = baseline.reported.merge
+    let merge_head = baseline.reported.merge_head.clone()
+    if poll.merge.is_some() && poll.state == .Open {
+        merge = poll.merge
+        merge_head = poll.head.clone()
+    }
+    // Mergeability first known after computing is already on the target, so it reports nothing.
+    if baseline.reported.merge.is_some() && merge != baseline.reported.merge {
+        if merge == .Some(.Behind) {
+            events.push(on_target(poll, .MergeBehind))
+        }
+        if merge == .Some(.Conflicted) {
+            events.push(on_target(poll, .MergeConflicted))
+        }
+    }
+    events.sort_by { a, b => report_order(a, b) }
+    (events, Snapshot { poll, reported: Reported { absence, colour, merge, merge_head, red_unfinished } })
+}
+
+/// Timed events first, by time, then by what they report.
+priv fn report_order(a: Event, b: Event) -> Ordering {
+    match (a.at, b.at) {
+        (.Some(x), .Some(y)) if x != y => x.cmp(y),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        _ => a.detail.cmp(b.detail),
+    }
+}
+
+/// A head's absence clock runs while babysit sees it open with no check; `ci.absent` reports it
+/// once it has run long enough, and never again for that head.
+priv fn absence_after(poll: Poll, before: Option<Absence>, now: Time) -> (Option<Absence>, Option<Event>) {
+    let .Some(head) = poll.head else { return (.None, .None) }
+    if poll.state != .Open || poll.ci.is_some() {
+        return (if before == .Some(.Reported) { before } else { .None }, .None)
+    }
+    let seconds = now.seconds.to_u64()
+    let since: u64 = match before {
+        .None => return (.Some(.Since(seconds)), .None),
+        .Some(.Reported) => return (before, .None),
+        .Some(.Since(since)) => since,
+    }
+    let minutes = (std.num.max(seconds, since) - since) / SECONDS_PER_MINUTE
+    if minutes < ABSENT_AFTER_MINUTES {
+        return (before, .None)
+    }
+    (.Some(.Reported), .Some(on_target(poll, .CiAbsent { head_sha: head.clone(), minutes })))
+}
+
+/// The comments `poll` created or edited since `baseline`, in or outside threads.
+priv fn comment_events(baseline: Poll, poll: Poll) -> Vec<Event> {
+    let events: Vec<Event> = []
+    for comment in poll.comments {
+        let seen = seen_at(baseline.comments, comment.id)
+        let .Some(seen) = seen else {
+            events.push(comment_created(comment))
+            continue
+        }
+        if baseline.comments[seen].body != comment.body {
+            events.push(comment_edited(comment, .None, comment.reply_to))
+        }
+    }
+    for thread in poll.threads {
+        for i in 0..thread.comments.len() {
+            let comment = thread.comments[i].clone()
+            let .Some(body) = threaded_body(baseline, thread, comment.id) else {
+                events.push(thread_comment(thread, comment, comment == thread.comments[0]))
+                continue
+            }
+            if body != comment.body {
+                events.push(comment_edited(comment, .Some(thread.id.clone()), .Some(thread.reply_to.clone())))
+            }
+        }
+    }
+    events
+}
+
+priv fn seen_at(comments: Vec<Comment>, id: str) -> Option<u64> {
+    comments.find_index { seen => seen.id == id }
+}
+
+/// The body `baseline` holds for a comment now in `thread`. Top-level and thread comment ids are
+/// separate namespaces, but a reply turns a GitLab comment into its discussion's thread, keeping
+/// its id.
+priv fn threaded_body(baseline: Poll, thread: Thread, id: str) -> Option<str> {
+    for seen_thread in baseline.threads {
+        if seen_at(seen_thread.comments, id) is .Some(at) {
+            return .Some(seen_thread.comments[at].body.clone())
+        }
+    }
+    for seen in baseline.comments {
+        if seen.id == id && seen.reply_to is .Some(reply_to) && reply_to == thread.reply_to {
+            return .Some(seen.body.clone())
+        }
+    }
+    .None
+}
+
+priv fn review_events(baseline: Poll, poll: Poll, mut events: Vec<Event>) {
+    for review in poll.reviews {
+        let seen = baseline.reviews.find_index { seen => seen.id == review.id }
+        let withdrawn = review.state == .Dismissed
+        // A review first seen dismissed was submitted and withdrawn in between.
+        if seen.is_none() && !withdrawn {
+            events.push(review_submitted(review))
+        }
+        if seen is .Some(at) && withdrawn && baseline.reviews[at].state != .Dismissed {
+            events.push(Event {
+                detail: .ReviewWithdrawn { review_id: review.forge_id.clone() },
+                url: review.url.clone(),
+                at: review.withdrawn_at.clone(),
+                actor: review.withdrawn_by.clone(),
+                subject: review.actor.clone(),
+            })
+        }
+    }
+    // A lapsed review's forge records neither when it lapsed nor who made it.
+    for seen in baseline.reviews {
+        if seen.lapses && poll.reviews.all({ review => review.id != seen.id }) {
+            events.push(Event {
+                detail: .ReviewWithdrawn { review_id: seen.forge_id.clone() },
+                url: seen.url.clone(),
+                subject: seen.actor.clone(),
+            })
+        }
+    }
+}
+
+priv fn review_submitted(review: Review) -> Event {
+    Event {
+        detail: .ReviewSubmitted {
+            review_id: review.forge_id.clone(),
+            state: review.state,
+            body: review.body.clone(),
+        },
+        url: review.url.clone(),
+        at: review.at.clone(),
+        actor: review.actor.clone(),
+    }
+}
+
+priv fn state_changed(poll: Poll) -> Event {
+    let detail: Detail = match poll.state {
+        .Closed => .StateClosed,
+        .Merged => .StateMerged,
+        .Open => .StateReopened,
+    }
+    Event {
+        detail,
+        url: poll.url.clone(),
+        at: poll.state_changed_at.clone(),
+        actor: poll.state_changed_by.clone(),
+    }
+}
+
+/// An event about the target as a whole, which the forge neither times nor attributes.
+priv fn on_target(poll: Poll, move detail: Detail) -> Event {
+    Event { detail, url: poll.url.clone() }
+}
+
+priv fn ci_report(head: str, ci: Ci, colour: Colour) -> CiReport {
+    let report = CiReport { colour, head_sha: head.clone(), checks: [], warnings: [] }
+    for check in ci.checks {
+        if check.deciding && (check.assessment == .Failed || check.assessment == .Waiting) {
+            report.checks.push(check_report(check))
+        }
+        if !check.deciding && check.assessment == .Failed {
+            report.warnings.push(check_report(check))
+        }
+    }
+    report
+}
+
+priv fn check_report(check: Check) -> CheckReport {
+    CheckReport {
+        name: check.name.clone(),
+        conclusion: check.conclusion.clone(),
+        url: check.url.clone(),
+        job_id: check.job_id.clone(),
+    }
+}
+
+priv fn comment_created(comment: Comment) -> Event {
+    Event {
+        detail: .CommentCreated {
+            comment_id: comment.id.clone(),
+            body: comment.body.clone(),
+            reply_to: comment.reply_to.clone(),
+        },
+        url: comment.url.clone(),
+        at: .Some(comment.at.clone()),
+        actor: comment.actor.clone(),
+    }
+}
+
+priv fn comment_edited(comment: Comment, thread_id: Option<str>, reply_to: Option<str>) -> Event {
+    Event {
+        detail: .CommentEdited {
+            comment_id: comment.id.clone(),
+            body: comment.body.clone(),
+            thread_id: thread_id.clone(),
+            reply_to: reply_to.clone(),
+        },
+        url: comment.url.clone(),
+        at: comment.edited_at.clone(),
+        actor: comment.editor.clone(),
+    }
+}
+
+priv fn thread_comment(thread: Thread, comment: Comment, opens: bool) -> Event {
+    let detail: Detail = if opens {
+        .ThreadOpened {
+            thread_id: thread.id.clone(),
+            comment_id: comment.id.clone(),
+            reply_to: thread.reply_to.clone(),
+            body: comment.body.clone(),
+            position: thread.position.clone(),
+            review_id: comment.review_id.clone(),
+        }
+    } else {
+        .ThreadReplied {
+            thread_id: thread.id.clone(),
+            comment_id: comment.id.clone(),
+            reply_to: thread.reply_to.clone(),
+            body: comment.body.clone(),
+            review_id: comment.review_id.clone(),
+        }
+    }
+    Event { detail, url: comment.url.clone(), at: .Some(comment.at.clone()), actor: comment.actor.clone() }
+}
+
+priv fn resolution(thread: Thread) -> Event {
+    let thread_id = thread.id.clone()
+    let reply_to = thread.reply_to.clone()
+    if thread.resolved {
+        return Event {
+            detail: .ThreadResolved { thread_id, reply_to },
+            url: thread.url.clone(),
+            actor: thread.resolved_by.clone(),
+        }
+    }
+    Event { detail: .ThreadUnresolved { thread_id, reply_to }, url: thread.url.clone() }
+}

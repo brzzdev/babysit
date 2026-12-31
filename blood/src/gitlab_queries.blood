@@ -1,0 +1,229 @@
+namespace babysit
+
+const GITLAB_ISSUE_POLL_QUERY: str = r#"query ($id: IssueID!, $notesAfter: String) {
+  issue(id: $id) {
+    closedAt
+    state
+    notes(first: 100, after: $notesAfter, filter: ONLY_COMMENTS) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        author {
+          ...user
+        }
+        body
+        createdAt
+        discussion {
+          id
+          resolvable
+          resolved
+        }
+        id
+        lastEditedAt
+        lastEditedBy {
+          ...user
+        }
+        url
+      }
+    }
+  }
+}
+
+fragment user on User {
+  bot
+  id
+  username
+}
+"#
+
+const GITLAB_JOB_POLL_QUERY: str = r#"query ($id: JobID!, $project: ID!) {
+  project(fullPath: $project) {
+    job(id: $id) {
+      finishedAt
+      name
+      pipeline {
+        ... on Pipeline {
+          sha
+          status
+        }
+      }
+      status
+    }
+    webUrl
+  }
+}
+"#
+
+const GITLAB_PIPELINE_POLL_QUERY: str = r#"query ($iid: ID!, $jobsAfter: String, $project: ID!) {
+  project(fullPath: $project) {
+    pipeline(iid: $iid) {
+      finishedAt
+      id
+      jobs(first: 100, after: $jobsAfter, retried: false) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          allowFailure
+          id
+          name
+          status
+          webPath
+        }
+      }
+      newest: jobs(first: 1, retried: false) {
+        nodes {
+          id
+        }
+      }
+      path
+      sha
+      status
+    }
+    webUrl
+  }
+}
+"#
+
+const GITLAB_POLL_QUERY: str = r#"query (
+  $id: MergeRequestID!
+  $approvers: Boolean = true
+  $approversAfter: String
+  $fallback: Boolean = false
+  $fallbackPipeline: [ID!]
+  $jobs: Boolean = true
+  $jobsAfter: String
+  $notes: Boolean = true
+  $notesAfter: String
+  $reviewers: Boolean = true
+  $reviewersAfter: String
+) {
+  mergeRequest(id: $id) {
+    closedAt
+    conflicts
+    detailedMergeStatus
+    diffHeadSha
+    fallbackPipeline: pipelines(ids: $fallbackPipeline, first: 1) @include(if: $fallback) {
+      nodes {
+        ...pipeline
+      }
+    }
+    headPipeline {
+      ...pipeline
+    }
+    mergeUser {
+      ...user
+    }
+    mergeabilityChecks {
+      identifier
+      status
+    }
+    mergedAt
+    pipelines(first: 10, source: "merge_request_event") {
+      nodes {
+        id
+        mergeRequestEventType
+        path
+        sha
+        status
+      }
+    }
+    project {
+      allowMergeOnSkippedPipeline
+    }
+    projectId
+    retargeted
+    state
+    approvedBy(first: 100, after: $approversAfter) @include(if: $approvers) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        ...user
+      }
+    }
+    notes(first: 100, after: $notesAfter, filter: ONLY_COMMENTS) @include(if: $notes) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        author {
+          ...user
+        }
+        body
+        createdAt
+        discussion {
+          id
+          resolvable
+          resolved
+          resolvedBy {
+            ...user
+          }
+        }
+        id
+        lastEditedAt
+        lastEditedBy {
+          ...user
+        }
+        position {
+          filePath
+          newLine
+          oldLine
+        }
+        url
+      }
+    }
+    reviewers(first: 100, after: $reviewersAfter) @include(if: $reviewers) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        ...user
+        mergeRequestInteraction {
+          reviewState
+        }
+      }
+    }
+  }
+}
+
+fragment pipeline on Pipeline {
+  id
+  jobs(first: 100, after: $jobsAfter, retried: false) @include(if: $jobs) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      allowFailure
+      id
+      name
+      status
+      webPath
+    }
+  }
+  mergeRequestEventType
+  path
+  sha
+  status
+}
+
+fragment user on User {
+  bot
+  id
+  username
+}
+"#
+
+const GITLAB_VIEWER_QUERY: str = r#"query {
+  currentUser {
+    id
+  }
+}
+"#

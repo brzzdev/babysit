@@ -1,0 +1,386 @@
+namespace babysit
+
+/// Read and write for everyone, less the umask.
+const FILE_MODE: u32 = 0o666
+const VERSION: u64 = 1
+
+/// The caller-owned file of baselines, held under a [[SnapshotLock]] while in use.
+pub struct SnapshotFile {
+    priv path: str
+    /// In order of their URLs.
+    priv entries: Vec<Entry>
+}
+
+pub struct Entry {
+    pub forge_id: str
+    pub url: str
+    pub snapshot: Snapshot
+}
+
+pub enum SnapshotFileError {
+    /// The file isn't a snapshot file, or isn't one of this version.
+    Unreadable(str)
+    Io(std.sys.IoKind)
+    LockHeld
+}
+
+@derive(std.Json)
+priv struct ContentsJson {
+    version: u64
+    targets: Map<str, EntryJson>
+}
+
+@derive(std.Json)
+priv struct EntryJson {
+    forge_id: str
+    url: str
+    snapshot: SnapshotJson
+}
+
+@derive(std.Json)
+priv struct SnapshotJson {
+    comments: Vec<Comment>
+    head: Option<str>
+    reviews: Vec<Review>
+    state: TargetState
+    threads: Vec<ThreadJson>
+    reported: ReportedJson = ReportedJson {}
+}
+
+@derive(std.Json)
+priv struct ThreadJson {
+    comments: Vec<Comment>
+    id: str
+    line: Option<u64>
+    path: Option<str>
+    reply_to: str
+    resolved: bool
+    resolved_by: Option<Account>
+    url: str
+}
+
+@derive(std.Json)
+priv struct ReportedJson {
+    absence: Option<std.json.Value> = .None
+    colour: Option<Colour> = .None
+    merge: Option<Merge> = .None
+    merge_head: Option<str> = .None
+    red_unfinished: bool = false
+}
+
+/// What every snapshot file version shares, which tells one from a foreign file.
+@derive(std.Json)
+priv struct AnyVersionJson {
+    version: u64
+    targets: Map<str, std.json.Value>
+}
+
+/// Locks the snapshot file at `path` through `<path>.lock`.
+pub fn lock_snapshot_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { SnapshotFileError } {
+    let lock = open_created(lock_path(path), .ReadWriteCreate) catch {
+        std.sys.IoError { kind, .. } => fail .Io(kind),
+    }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move lock)
+            fail (if kind is .WouldBlock { SnapshotFileError.LockHeld } else { SnapshotFileError.Io(kind) })
+        },
+    }
+    lock
+}
+
+/// Unlocks before closing, since closing alone leaves the lock held while a child forked mid-spawn
+/// still shares the descriptor.
+pub fn unlock_snapshot_file(move lock: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.lock(lock, .Unlock)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+pub fn SnapshotFile.read(path: str) -> SnapshotFile needs { std.sys.Fs } fails { SnapshotFileError } {
+    let file = SnapshotFile { path: path.clone(), entries: [] }
+    let .Some(bytes) = read_if_present(path)? else { return file }
+    let contents: ContentsJson = std.json.decode_bytes(bytes) catch {
+        bad => fail foreign(path, bad.format()),
+    }
+    if contents.version != VERSION {
+        fail foreign(path, "version ${contents.version} is not supported")
+    }
+    let ContentsJson { version: _, targets } = contents
+    for entry in move targets.into_entries() {
+        let (url, json) = entry
+        file.put(entry_from(url, move json))
+    }
+    file
+}
+
+priv fn entry_from(key: str, move json: EntryJson) -> Entry {
+    let EntryJson { forge_id, url: _, snapshot } = json
+    let SnapshotJson { comments, head, reviews, state, threads: stored, reported: recorded } = snapshot
+    let threads: Vec<Thread> = []
+    for thread in move stored {
+        let ThreadJson { comments, id, line, path, reply_to, resolved, resolved_by, url } = thread
+        let position: Option<Position> = .None
+        if path is .Some(named) {
+            position = .Some(Position { line, path: named.clone() })
+        }
+        threads.push(Thread { comments, id, position, reply_to, resolved, resolved_by, url })
+    }
+    let ReportedJson { absence, colour, merge, merge_head, red_unfinished } = recorded
+    let reported = Reported {
+        absence: if absence is .Some(stored) { absence_from(stored) } else { .None },
+        colour,
+        merge,
+        merge_head,
+        red_unfinished,
+    }
+    let poll = Poll { comments, head, reviews, state, threads, url: "" }
+    Entry { forge_id, url: key.clone(), snapshot: Snapshot { poll, reported } }
+}
+
+priv fn absence_from(json: std.json.Value) -> Option<Absence> {
+    if json.get_view("since") is .Some(since) && since.as_u64() is .Some(seconds) {
+        return .Some(.Since(seconds))
+    }
+    .Some(.Reported)
+}
+
+/// The baseline held for `target`, guarding a reused path and re-keying a rename. Forge ids are
+/// unique only within one host.
+pub fn SnapshotFile.baseline(mut f: SnapshotFile, target: Target) -> Option<Snapshot> {
+    if f.entries.find_index({ entry => entry.url == target.url }) is .Some(at) {
+        if f.entries[at].forge_id != target.forge_id {
+            return .None
+        }
+        return .Some(f.entries[at].snapshot.clone())
+    }
+    let host = url_host(target.url)
+    let moved = f.entries.find_index { entry =>
+        entry.forge_id == target.forge_id && is_on_host(entry.url, host)
+    }
+    let .Some(at) = moved else { return .None }
+    let .Some(entry) = f.entries.try_remove(at) else { return .None }
+    entry.url = target.url.clone()
+    let snapshot = entry.snapshot.clone()
+    f.put(entry)
+    .Some(snapshot)
+}
+
+/// Records `entry` under its URL, in memory until the next save.
+pub fn SnapshotFile.put(mut f: SnapshotFile, move entry: Entry) {
+    if f.entries.find_index({ held => held.url == entry.url }) is .Some(at) {
+        f.entries[at] = entry
+        return
+    }
+    f.entries.push(entry)
+    f.entries.sort_by { a, b => a.url.cmp(b.url) }
+}
+
+/// Replaces the file atomically with the entries held, through a temp file.
+pub fn SnapshotFile.save(f: SnapshotFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", VERSION)
+    w.key("targets")
+    w.begin_object()
+    for entry in f.entries {
+        w.key(entry.url)
+        w.begin_object()
+        w.field_str("forge_id", entry.forge_id)
+        w.field_str("url", entry.url)
+        w.key("snapshot")
+        write_snapshot(mut w, entry.snapshot)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    replace_file(f.path, pretty(w.finish()))?
+}
+
+priv fn write_snapshot(mut w: std.json.Writer, snapshot: Snapshot) {
+    w.begin_object()
+    w.field("comments", snapshot.poll.comments)
+    w.field_opt("head", snapshot.poll.head)
+    w.field("reviews", snapshot.poll.reviews)
+    w.field("state", snapshot.poll.state)
+    w.key("threads")
+    w.begin_array()
+    for thread in snapshot.poll.threads {
+        w.begin_object()
+        w.field("comments", thread.comments)
+        w.field_str("id", thread.id)
+        write_position(mut w, thread.position)
+        w.field_str("reply_to", thread.reply_to)
+        w.field_bool("resolved", thread.resolved)
+        w.field("resolved_by", thread.resolved_by)
+        w.field_str("url", thread.url)
+        w.end_object()
+    }
+    w.end_array()
+    write_reported(mut w, snapshot.reported)
+    w.end_object()
+}
+
+priv fn write_reported(mut w: std.json.Writer, reported: Reported) {
+    let settled = reported.colour.is_none() && reported.merge.is_none() && reported.merge_head.is_none()
+    if settled && reported.absence.is_none() && !reported.red_unfinished {
+        return
+    }
+    w.key("reported")
+    w.begin_object()
+    match reported.absence {
+        .Some(.Reported) => w.field_str("absence", "reported"),
+        .Some(.Since(seconds)) => {
+            w.key("absence")
+            w.begin_object()
+            w.field_u64("since", seconds)
+            w.end_object()
+        },
+        .None => {},
+    }
+    w.field("colour", reported.colour)
+    w.field("merge", reported.merge)
+    w.field_opt("merge_head", reported.merge_head)
+    w.field_bool("red_unfinished", reported.red_unfinished)
+    w.end_object()
+}
+
+/// Replaces the file at `path` with `text` through `<path>.tmp`, so a reader sees all or nothing.
+pub fn replace_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp_path = temp_path(path)
+    // Created afresh, so an existing link there is never followed.
+    remove_if_present(temp_path)?
+    let temp = open_created(temp_path, .CreateNew)?
+    let written = try fill(temp, text)
+    std.sys.Fs.close_quiet(move temp)
+    if written is .Err(error) {
+        fail std.sys.IoError { kind: error.kind, path: error.path.clone() }
+    }
+    std.sys.Fs.rename(temp_path, path)?
+}
+
+priv fn fill(file: std.os.Fd, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(file, text)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv fn open_created(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, FILE_MODE)?
+}
+
+/// Deletes the snapshot file of any version and its temp file, keeping `<path>.lock`: deleting the
+/// lock while another process opens it would let two runs each lock a different file.
+pub fn forget_snapshot_file(path: str) needs { std.sys.Fs } fails { SnapshotFileError } {
+    if !is_present(path)? && !is_present(lock_path(path))? {
+        return
+    }
+    let lock = lock_snapshot_file(path)?
+    let forgotten = try remove_snapshot(path)
+    unlock_snapshot_file(move lock)
+    forgotten?
+}
+
+priv fn remove_snapshot(path: str) needs { std.sys.Fs } fails { SnapshotFileError } {
+    if read_if_present(path)? is .Some(bytes) {
+        let _: AnyVersionJson = std.json.decode_bytes(bytes) catch {
+            bad => fail foreign(path, bad.format()),
+        }
+    }
+    try {
+        remove_if_present(path)?
+        remove_if_present(temp_path(path))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io(kind),
+    }
+}
+
+priv fn is_present(path: str) -> bool needs { std.sys.Fs } fails { SnapshotFileError } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(_) => true,
+        .Err(error) => {
+            if !(error.kind is .NotFound) {
+                fail .Io(error.kind)
+            }
+            false
+        },
+    }
+}
+
+/// Whether replacing `out` through its temp file would write over the snapshot file at
+/// `snapshot`, its lock, or its temp file.
+pub fn collides(snapshot: str, out: str) -> bool needs { std.sys.Fs } {
+    for written in [out.clone(), temp_path(out)] {
+        for owned in [snapshot.clone(), lock_path(snapshot), temp_path(snapshot)] {
+            if is_same_file(owned, written) { return true }
+        }
+    }
+    false
+}
+
+/// Whether two paths name the same file: by identity where both exist, which sees through case,
+/// links, and symlinks, and otherwise by path, read through `.`, `..`, and symlinked directories.
+priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if metadata(a) is .Some(x) && metadata(b) is .Some(y) {
+        return x.file_id() == y.file_id()
+    }
+    let resolved_a = resolved(a)
+    a == b || resolved_a.is_some() && resolved_a == resolved(b)
+}
+
+/// What `path` leads to, or `.None` where nothing can be read there.
+pub fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    let name = std.path.file_name(path) catch { NotFound { .. } => return .None }
+    let parent = std.path.parent(path) ?? "."
+    let directory = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent }) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(std.path.join(directory, name))
+}
+
+priv fn lock_path(path: str) -> str {
+    with_added_extension(path, "lock")
+}
+
+priv fn temp_path(path: str) -> str {
+    with_added_extension(path, "tmp")
+}
+
+/// `path` with `.<extension>` after its file name, or unchanged where it ends in none.
+priv fn with_added_extension(path: str, extension: str) -> str {
+    let named = path.clone()
+    while named.len() > 1 && (named.ends_with("/") || named.ends_with("/.")) {
+        named = named[..named.len() - 1].clone()
+    }
+    let is_nameless = named == "" || named == "." || named == "/" || named == ".." || named.ends_with("/..")
+    if is_nameless { path.clone() } else { "$named.$extension" }
+}
+
+/// The file's bytes, or `.None` when it doesn't exist.
+priv fn read_if_present(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { SnapshotFileError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return .None
+            }
+            fail .Io(kind)
+        },
+    }
+    .Some(bytes)
+}
+
+priv fn foreign(path: str, reason: str) -> SnapshotFileError {
+    .Unreadable("$path is not a babysit snapshot file: $reason")
+}
+
+pub fn remove_if_present(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path) catch {
+        error => {
+            if !(error.kind is .NotFound) {
+                fail error
+            }
+        },
+    }
+}

@@ -1,0 +1,594 @@
+namespace babysit
+
+const CI_CREATED: str = "CREATED"
+const CI_MANUAL: str = "MANUAL"
+const CI_SKIPPED: str = "SKIPPED"
+const ISSUE_GID: str = "gid://gitlab/Issue/"
+/// A build's or a bridge's global id: both are commit statuses.
+const JOB_GID: str = "gid://gitlab/CommitStatus/"
+const MERGE_REQUEST_GID: str = "gid://gitlab/MergeRequest/"
+const PIPELINE_CHECK: str = "pipeline"
+const PIPELINE_GID: str = "gid://gitlab/Ci::Pipeline/"
+/// Joins a pipeline target's global id to its iid in its forge id.
+const PIPELINE_IID: str = "?iid="
+/// The rate limit GitLab applies to a request it took as anonymous.
+const UNAUTHENTICATED: str = "throttle_unauthenticated_api"
+
+pub fn GitLab.resolve(reference: Reference, kind: TargetKind, number: u64, project: str, deadline: Option<Time>) -> (Target, Hints) needs { Commands } fails { Failure } {
+    let (resource, global_id) = match kind {
+        .ChangeRequest => ("merge_requests", MERGE_REQUEST_GID.clone()),
+        .Issue => ("issues", ISSUE_GID.clone()),
+        .Job => return GitLab.resolve_job(reference, number, project, deadline)?,
+        .Pipeline => ("pipelines", PIPELINE_GID.clone()),
+    }
+    let path = "projects/${project.replace("/", "%2F")}/$resource/$number"
+    let (response, hints) = GitLab.call(["api", "-i", "--hostname", reference.host.clone(), path], deadline)?
+    let found: GitLab.RestTarget = GitLab.decode(response.body) catch {
+        failure => fail Failure.paced(move failure, hints),
+    }
+    let forge_id = "$global_id${found.id}"
+    if kind == .Pipeline {
+        let .Some(iid) = found.iid else {
+            fail GitLab.fatal(.TargetNotFound, "${found.web_url} predates pipeline iids, so GitLab's GraphQL API can't find it")
+        }
+        forge_id = "$forge_id$PIPELINE_IID$iid"
+    }
+    let target = Target {
+        forge: .GitLab,
+        forge_id,
+        host: reference.host.clone(),
+        kind,
+        url: found.web_url.clone(),
+    }
+    (target, hints)
+}
+
+pub fn GitLab.poll(target: Target, deadline: Option<Time>) -> (Poll, Hints) needs { Commands } fails { Failure } {
+    let hints = Hints {}
+    let polled = match target.kind {
+        .ChangeRequest => try GitLab.poll_pages(target, deadline, mut hints),
+        .Issue => try GitLab.poll_issue(target, deadline, mut hints),
+        .Job => try GitLab.poll_job(target, deadline, mut hints),
+        .Pipeline => try GitLab.poll_pipeline(target, deadline, mut hints),
+    }
+    match move polled {
+        .Ok(poll) => (poll, hints),
+        .Err(failure) => fail Failure.paced(move failure, hints),
+    }
+}
+
+pub fn GitLab.viewer(host: str, deadline: Option<Time>) -> (str, Hints) needs { Commands } fails { Failure } {
+    let hints = Hints {}
+    let data = GitLab.graphql<GitLab.ViewerData>(host, GITLAB_VIEWER_QUERY, [], deadline, mut hints) catch {
+        failure => fail Failure.paced(move failure, hints),
+    }
+    let .Some(user) = data.current_user else {
+        fail GitLab.fatal(.Auth, "glab is not logged in to $host; run `glab auth login`")
+    }
+    (user.id.clone(), hints)
+}
+
+/// The reply and its pacing, or the failure, classified from stdout before stderr.
+priv fn GitLab.call(args: Vec<str>, deadline: Option<Time>) -> (Response, Hints) needs { Commands } fails { Failure } {
+    let output = run_cli(.GitLab, "glab", args, deadline)?
+    let reason = output.stderr.trim()
+    let .Some(response) = Response.parse(output.stdout) else {
+        fail GitLab.transient("glab printed no HTTP reply: $reason")
+    }
+    if response.header("ratelimit-name") == .Some(UNAUTHENTICATED) {
+        fail GitLab.fatal(.Auth, "GitLab took glab's request as anonymous; log in with `glab auth login`")
+    }
+    let quota_spent = response.header("ratelimit-remaining") == .Some("0")
+    let reset: Option<Time> = .None
+    if quota_spent && response.seconds("ratelimit-reset") is .Some(since_epoch) {
+        reset = .Some(Time.from_unix(since_epoch))
+    }
+    let hints = Hints { reset, retry_after: response.seconds("retry-after") }
+    if response.is_success() {
+        return (response, hints)
+    }
+    if response.status == STATUS_TOO_MANY_REQUESTS || quota_spent {
+        fail .RateLimited { forge: .GitLab, hints }
+    }
+    match response.status {
+        STATUS_UNAUTHORIZED | STATUS_FORBIDDEN => fail GitLab.fatal(.Auth, reason),
+        STATUS_NOT_FOUND => {
+            fail GitLab.fatal(.TargetNotFound, "not found or not visible to glab: $reason")
+        },
+        status => fail .Transient { forge: .GitLab, hints, message: "HTTP $status: $reason" },
+    }
+}
+
+/// The decoded reply, folding its pacing into `hints`; any GraphQL error fails the call.
+priv fn GitLab.graphql<T: std.Json>(host: str, query: str, variables: Vec<str>, deadline: Option<Time>, mut hints: Hints) -> T needs { Commands } fails { Failure } {
+    let args: Vec<str> = ["api", "-i", "--hostname", host.clone(), "graphql", "-f", "query=$query"]
+    for variable in variables {
+        args.push(variable.clone())
+    }
+    let (response, pacing) = GitLab.call(args, deadline)?
+    hints = hints.merge(pacing)
+    let reply: GitLab.Reply<T> = GitLab.decode(response.body)?
+    let GitLab.Reply { data, errors } = reply
+    if !errors.is_empty() {
+        fail GitLab.transient(errors[0].message)
+    }
+    let .Some(data) = move data else {
+        fail GitLab.transient("glab returned neither data nor an error")
+    }
+    data
+}
+
+/// A job, bridges included, its URL built from its project's, since a bridge has none.
+priv fn GitLab.resolve_job(reference: Reference, number: u64, project: str, deadline: Option<Time>) -> (Target, Hints) needs { Commands } fails { Failure } {
+    let target = Target {
+        forge: .GitLab,
+        forge_id: "$JOB_GID$number",
+        host: reference.host.clone(),
+        kind: .Job,
+        url: reference.given.clone(),
+    }
+    let hints = Hints {}
+    let found = GitLab.ci_project(target, project, [], deadline, mut hints) catch {
+        failure => fail Failure.paced(move failure, hints),
+    }
+    if found is .Some(found) && found.job.is_some() {
+        target.url = "${found.web_url}/-/jobs/$number"
+        return (target, hints)
+    }
+    fail GitLab.fatal(.TargetNotFound, "${reference.given} is not found or not visible to glab")
+}
+
+/// The project holding a job or pipeline, with the page of jobs `jobs` asks for, or `.None`
+/// where glab can't see the project.
+priv fn GitLab.ci_project(target: Target, project: str, jobs: Vec<str>, deadline: Option<Time>, mut hints: Hints) -> Option<GitLab.CiProject> needs { Commands } fails { Failure } {
+    let on_job = target.kind == .Job
+    // The iid finds a child pipeline where its global id doesn't.
+    let iid = if cut(target.forge_id, PIPELINE_IID) is .Some(parts) { parts.1.clone() } else { "" }
+    let lookup = if on_job { "id=${target.forge_id}" } else { "iid=$iid" }
+    let variables: Vec<str> = ["-f", lookup, "-f", "project=$project"]
+    for variable in jobs {
+        variables.push(variable.clone())
+    }
+    let query = if on_job { GITLAB_JOB_POLL_QUERY } else { GITLAB_PIPELINE_POLL_QUERY }
+    let data = GitLab.graphql<GitLab.CiData>(target.host, query, variables, deadline, mut hints)?
+    data.project
+}
+
+/// The job as its only check, deciding even where it may fail, since it is the target. It waits
+/// where its pipeline holds it behind a manual job, and where it was skipped, having never run.
+priv fn GitLab.poll_job(target: Target, deadline: Option<Time>, mut hints: Hints) -> Poll needs { Commands } fails { Failure } {
+    let project = GitLab.ci_project(target, GitLab.project_of(target), [], deadline, mut hints)?
+    let .Some(project) = move project else { fail GitLab.gone(target) }
+    let .Some(job) = project.job else { fail GitLab.gone(target) }
+    let held = job.status == CI_SKIPPED || GitLab.is_blocked_by_manual(job.pipeline.status, job.status)
+    let assessment: Assessment = if held { .Waiting } else { GitLab.job_assessment(job.status) }
+    let check = Check {
+        assessment,
+        conclusion: std.text.ascii_lower_str(job.status),
+        deciding: true,
+        job_id: .Some(GitLab.rest_id(target.forge_id)),
+        name: job.name.clone(),
+        url: .Some(target.url.clone()),
+    }
+    let ci = Ci { checks: [check], required_known: true }
+    GitLab.ci_target_poll(target, job.pipeline.sha, move ci, assessment, job.finished_at)
+}
+
+/// Pages the pipeline's jobs to their end, assessing them as a merge request's pipeline, and
+/// fails the poll if a retry lands between pages, ahead of the cursor, as its newest job.
+priv fn GitLab.poll_pipeline(target: Target, deadline: Option<Time>, mut hints: Hints) -> Poll needs { Commands } fails { Failure } {
+    let project = GitLab.project_of(target)
+    let jobs = Paged.new<GitLab.Job>(.GitLab, "jobs")
+    let newest: Option<str> = .None
+    let first_page = true
+    loop {
+        let variables: Vec<str> = []
+        jobs.ask(mut variables)
+        let found = GitLab.ci_project(target, project, variables, deadline, mut hints)?
+        let .Some(found) = move found else { fail GitLab.gone(target) }
+        let .Some(page) = found.pipeline else { fail GitLab.gone(target) }
+        jobs.take(page.jobs.take())?
+        if first_page {
+            newest = page.newest_job_id()
+        } else if newest != page.newest_job_id() {
+            fail GitLab.transient("a job was retried between pages")
+        }
+        first_page = false
+        if jobs.done() {
+            // With no merge for it to block, a skipped pipeline passes as a skipped job in it does.
+            let ci = GitLab.ci(page, jobs.nodes, target.url, .Accepted)
+            return GitLab.ci_target_poll(target, page.sha, move ci, GitLab.job_assessment(page.status), page.finished_at)
+        }
+    }
+}
+
+/// Pages every connection to its end, failing the poll if the head or its CI source changes.
+priv fn GitLab.poll_pages(target: Target, deadline: Option<Time>, mut hints: Hints) -> Poll needs { Commands } fails { Failure } {
+    let approvers = Paged.new<GitLab.User>(.GitLab, "approvers")
+    let jobs = Paged.new<GitLab.Job>(.GitLab, "jobs")
+    let notes = Paged.new<GitLab.Note>(.GitLab, "notes")
+    let reviewers = Paged.new<GitLab.Reviewer>(.GitLab, "reviewers")
+    let first: Option<GitLab.MergeRequestPage> = .None
+    let head = ""
+    // The merge request pipeline standing in for a missing head pipeline.
+    let fallback: Option<GitLab.Pipeline> = .None
+    while !(approvers.done() && jobs.done() && notes.done() && reviewers.done()) {
+        let variables: Vec<str> = ["-f", "id=${target.forge_id}"]
+        approvers.ask(mut variables)
+        jobs.ask(mut variables)
+        notes.ask(mut variables)
+        reviewers.ask(mut variables)
+        if fallback is .Some(pipeline) && !jobs.done() {
+            variables.push("-F")
+            variables.push("fallback=true")
+            variables.push("-f")
+            variables.push("fallbackPipeline=${pipeline.id}")
+        }
+        let data = GitLab.graphql<GitLab.Data>(target.host, GITLAB_POLL_QUERY, variables, deadline, mut hints)?
+        let .Some(page) = data.merge_request else { fail GitLab.gone(target) }
+        let .Some(page_head) = page.diff_head_sha.take() else {
+            fail GitLab.transient("${target.url} has no head commit yet")
+        }
+        if first is .Some(first) {
+            same_head(.GitLab, head, page_head)?
+            let candidates_moved = first.candidate_ids() != page.candidate_ids() || first.is_retargeted() != page.is_retargeted()
+            if first.pipeline_id() != page.pipeline_id() || fallback.is_some() && candidates_moved {
+                fail GitLab.transient("the head pipeline changed between pages")
+            }
+        } else {
+            head = page_head
+            fallback = GitLab.choose_pipeline(target, head, page, mut jobs, deadline, mut hints)?
+        }
+        approvers.take(page.approved_by.take())?
+        // The fallback's jobs are only asked for from the second page.
+        if first.is_some() || fallback.is_none() {
+            jobs.take(GitLab.take_jobs(mut page))?
+        }
+        notes.take(page.notes.take())?
+        reviewers.take(page.reviewers.take())?
+        if first.is_none() {
+            first = .Some(page)
+        }
+    }
+    let .Some(page) = move first else { fail GitLab.gone(target) }
+    let skipped: GitLab.Skipped = if page.skipped_accepted() { .Accepted } else { .Blocking }
+    let ci: Option<Ci> = .None
+    if fallback is .Some(pipeline) {
+        ci = .Some(if page.is_retargeted() {
+            GitLab.retargeted_ci(pipeline.status, target.url)
+        } else {
+            GitLab.ci(pipeline, jobs.nodes, target.url, skipped)
+        })
+    } else if page.head_pipeline is .Some(pipeline) {
+        if GitLab.is_built_on(head, pipeline, page.project_id, target.host, deadline, mut hints)? {
+            ci = .Some(GitLab.ci(pipeline, jobs.nodes, target.url, skipped))
+        }
+    }
+    let (comments, threads) = GitLab.conversation(notes.nodes)
+    let reviews: Vec<Review> = []
+    for user in approvers.nodes {
+        reviews.push(GitLab.reviewer_standing(target, user.account(), .Approved))
+    }
+    for reviewer in reviewers.nodes {
+        let .Some(interaction) = reviewer.merge_request_interaction else { continue }
+        let state: ReviewState = match interaction.review_state {
+            "REQUESTED_CHANGES" => .ChangesRequested,
+            "REVIEWED" => .Commented,
+            _ => continue,
+        }
+        let user = GitLab.User { bot: reviewer.bot, id: reviewer.id.clone(), username: reviewer.username.clone() }
+        reviews.push(GitLab.reviewer_standing(target, user.account(), state))
+    }
+    let (state_changed_at, state_changed_by) = page.change()
+    Poll {
+        ci,
+        comments,
+        head: .Some(head),
+        merge: page.merge(),
+        reviews,
+        state: page.state.target(),
+        state_changed_at,
+        state_changed_by,
+        threads,
+        url: target.url.clone(),
+    }
+}
+
+/// The page of jobs on the head pipeline, or on the fallback where there is none.
+priv fn GitLab.take_jobs(mut page: GitLab.MergeRequestPage) -> Option<Connection<GitLab.Job>> {
+    if move page.head_pipeline.take() is .Some(pipeline) {
+        let jobs = pipeline.jobs.take()
+        page.head_pipeline = .Some(pipeline)
+        return jobs
+    }
+    if move page.fallback_pipeline.take() is .Some(pipelines) && !pipelines.nodes.is_empty() {
+        return pipelines.nodes[0].jobs.take()
+    }
+    .None
+}
+
+/// Pages the issue's notes to their end.
+priv fn GitLab.poll_issue(target: Target, deadline: Option<Time>, mut hints: Hints) -> Poll needs { Commands } fails { Failure } {
+    let notes = Paged.new<GitLab.Note>(.GitLab, "notes")
+    loop {
+        let variables: Vec<str> = ["-f", "id=${target.forge_id}"]
+        notes.ask(mut variables)
+        let data = GitLab.graphql<GitLab.IssueData>(target.host, GITLAB_ISSUE_POLL_QUERY, variables, deadline, mut hints)?
+        let .Some(page) = data.issue else { fail GitLab.gone(target) }
+        let GitLab.IssuePage { closed_at, notes: note_page, state } = page
+        notes.take(.Some(note_page))?
+        if !notes.done() {
+            continue
+        }
+        // An issue's resolvable discussions never become threads.
+        let comments: Vec<Comment> = []
+        for note in move notes.nodes {
+            comments.push(GitLab.reply(move note))
+        }
+        return Poll {
+            comments,
+            state: state.target(),
+            state_changed_at: if state is .Closed { closed_at } else { .None },
+            url: target.url.clone(),
+        }
+    }
+}
+
+/// Picks the first page's fallback, the newest merge request pipeline that ran `head`, finishing
+/// `jobs` where CI needs none.
+priv fn GitLab.choose_pipeline(target: Target, head: str, page: GitLab.MergeRequestPage, mut jobs: Paged<GitLab.Job>, deadline: Option<Time>, mut hints: Hints) -> Option<GitLab.Pipeline> needs { Commands } fails { Failure } {
+    if page.head_pipeline is .Some(pipeline) {
+        if pipeline.sha != head && !pipeline.is_merged() {
+            jobs.finish()
+        }
+        return .None
+    }
+    if page.pipelines is .Some(candidates) {
+        for candidate in candidates.nodes {
+            if GitLab.is_built_on(head, candidate, page.project_id, target.host, deadline, mut hints)? {
+                if page.is_retargeted() {
+                    jobs.finish()
+                }
+                return .Some(candidate.clone())
+            }
+        }
+    }
+    jobs.finish()
+    .None
+}
+
+/// Whether `pipeline` ran `head`: on it, or on a merge commit whose second parent it is, which
+/// only REST lists.
+priv fn GitLab.is_built_on(head: str, pipeline: GitLab.Pipeline, project_id: u64, host: str, deadline: Option<Time>, mut hints: Hints) -> bool needs { Commands } fails { Failure } {
+    if pipeline.sha == head {
+        return true
+    }
+    if !pipeline.is_merged() {
+        return false
+    }
+    let path = "projects/$project_id/repository/commits/${pipeline.sha}?stats=false"
+    let (response, pacing) = GitLab.call(["api", "-i", "--hostname", host.clone(), path], deadline) catch {
+        // Only the merge request's own absence ends the run.
+        Failure.Fatal { kind, message, .. } if kind == .TargetNotFound => fail GitLab.transient(message),
+        failure => fail failure,
+    }
+    hints = hints.merge(pacing)
+    let commit: GitLab.Commit = GitLab.decode(response.body)?
+    commit.parent_ids.len() > 1 && commit.parent_ids[1] == head
+}
+
+/// What a skipped pipeline means for its target.
+@derive(Copy, Eq)
+priv enum GitLab.Skipped {
+    Accepted
+    Blocking
+}
+
+/// The pipeline's jobs at their latest attempts, deciding unless their failure is a warning, and
+/// the pipeline itself where it was skipped or no job decides.
+priv fn GitLab.ci(pipeline: GitLab.Pipeline, jobs: Vec<GitLab.Job>, target_url: str, when_skipped: GitLab.Skipped) -> Ci {
+    let origin = GitLab.web_origin(target_url)
+    let decided = false
+    let checks: Vec<Check> = []
+    for job in jobs {
+        if GitLab.is_blocked_by_manual(pipeline.status, job.status) {
+            continue
+        }
+        decided = decided || !job.allow_failure
+        checks.push(Check {
+            assessment: GitLab.job_assessment(job.status),
+            conclusion: std.text.ascii_lower_str(job.status),
+            deciding: !job.allow_failure,
+            job_id: .Some(GitLab.rest_id(job.id)),
+            name: job.name.clone(),
+            url: if job.web_path is .Some(path) { .Some("$origin$path") } else { .None },
+        })
+    }
+    let skipped = pipeline.status == CI_SKIPPED
+    if skipped || !decided {
+        checks.push(Check {
+            assessment: if skipped && when_skipped == .Blocking {
+                .Waiting
+            } else {
+                GitLab.job_assessment(pipeline.status)
+            },
+            conclusion: std.text.ascii_lower_str(pipeline.status),
+            deciding: true,
+            job_id: .None,
+            name: PIPELINE_CHECK.clone(),
+            url: .Some("$origin${pipeline.path}"),
+        })
+    }
+    Ci { checks, required_known: true }
+}
+
+/// Whether a job waits behind a deciding manual job: it stays created while its pipeline waits.
+priv fn GitLab.is_blocked_by_manual(pipeline_status: str, job_status: str) -> bool {
+    pipeline_status == CI_MANUAL && job_status == CI_CREATED
+}
+
+/// A job's or pipeline's poll: open while its `assessment` can change, and closed once it passed
+/// or failed.
+priv fn GitLab.ci_target_poll(target: Target, head: str, move ci: Ci, assessment: Assessment, finished_at: Option<str>) -> Poll {
+    let finished = assessment == .Failed || assessment == .Passed
+    Poll {
+        ci: .Some(ci),
+        comments: [],
+        head: .Some(head.clone()),
+        state: if finished { .Closed } else { .Open },
+        state_changed_at: if finished { finished_at.clone() } else { .None },
+        url: target.url.clone(),
+    }
+}
+
+/// The full path of the project a job or pipeline target's URL names.
+priv fn GitLab.project_of(target: Target) -> str {
+    let reference = Reference.parse(target.url) catch { Invalid { .. } => return "" }
+    match reference.locus {
+        .Numbered { project, .. } => project.clone(),
+        .SlackThread { .. } => "",
+    }
+}
+
+/// A finished retargeted pipeline waits on a new run, whatever its colour.
+priv fn GitLab.retargeted_ci(status: str, target_url: str) -> Ci {
+    let pending = GitLab.job_assessment(status) == .Pending
+    let check = Check {
+        assessment: if pending { .Pending } else { .Waiting },
+        conclusion: "retargeted",
+        deciding: true,
+        job_id: .None,
+        name: PIPELINE_CHECK.clone(),
+        url: .Some("$target_url/pipelines"),
+    }
+    Ci { checks: [check], required_known: true }
+}
+
+/// A status this mapping doesn't know is unsettled.
+priv fn GitLab.job_assessment(status: str) -> Assessment {
+    match status {
+        "SKIPPED" | "SUCCESS" => .Passed,
+        "CANCELED" | "FAILED" => .Failed,
+        "MANUAL" => .Waiting,
+        _ => .Pending,
+    }
+}
+
+/// The scheme and authority of a web URL such as `https://gitlab.com/o/p/-/merge_requests/1`.
+priv fn GitLab.web_origin(url: str) -> str {
+    let .Some(parts) = cut(url, "://") else { return "" }
+    "${parts.0}://${url_host(url)}"
+}
+
+/// Threads where GitLab lets them be resolved, and otherwise comments replying to their
+/// discussion.
+priv fn GitLab.conversation(move notes: Vec<GitLab.Note>) -> (Vec<Comment>, Vec<Thread>) {
+    let comments: Vec<Comment> = []
+    let threads: Vec<Thread> = []
+    for note in move notes {
+        if !note.discussion.resolvable {
+            comments.push(GitLab.reply(move note))
+            continue
+        }
+        let discussion_id = GitLab.rest_id(note.discussion.id)
+        let resolved = note.discussion.resolved
+        let resolved_by = GitLab.optional_account(note.discussion.resolved_by)
+        let position: Option<Position> = .None
+        if note.position is .Some(at) {
+            let line = if at.new_line.is_some() { at.new_line } else { at.old_line }
+            position = .Some(Position { line, path: at.file_path.clone() })
+        }
+        let comment = GitLab.reply(move note)
+        comment.reply_to = .None
+        if threads.find_index({ thread => thread.id == discussion_id }) is .Some(at) {
+            threads[at].comments.push(comment)
+            continue
+        }
+        threads.push(Thread {
+            id: discussion_id.clone(),
+            position,
+            reply_to: discussion_id,
+            resolved,
+            resolved_by,
+            url: comment.url.clone(),
+            comments: [comment],
+        })
+    }
+    (comments, threads)
+}
+
+/// The note as a comment replying to its discussion.
+priv fn GitLab.reply(move note: GitLab.Note) -> Comment {
+    let GitLab.Note {
+        author,
+        body,
+        created_at,
+        discussion,
+        id,
+        last_edited_at,
+        last_edited_by,
+        position: _,
+        url,
+    } = note
+    Comment {
+        actor: GitLab.optional_account(author),
+        at: created_at,
+        body,
+        edited_at: last_edited_at,
+        editor: GitLab.optional_account(last_edited_by),
+        id: GitLab.rest_id(id),
+        reply_to: .Some(GitLab.rest_id(discussion.id)),
+        review_id: .None,
+        url,
+    }
+}
+
+priv fn GitLab.optional_account(user: Option<GitLab.User>) -> Option<Account> {
+    if user is .Some(known) { .Some(known.account()) } else { .None }
+}
+
+/// A reviewer's standing as a review: GitLab neither times it nor gives it an id, and an approval
+/// lapses when it leaves the approver list.
+priv fn GitLab.reviewer_standing(target: Target, move reviewer: Account, state: ReviewState) -> Review {
+    let standing = match state {
+        .Approved => "Approved",
+        .ChangesRequested => "ChangesRequested",
+        .Commented => "Commented",
+        .Dismissed => "Dismissed",
+    }
+    Review {
+        id: "$standing:${reviewer.id ?? ""}",
+        actor: .Some(reviewer),
+        at: .None,
+        body: "",
+        forge_id: .None,
+        lapses: state == .Approved,
+        state,
+        url: target.url.clone(),
+        withdrawn_at: .None,
+        withdrawn_by: .None,
+    }
+}
+
+/// The REST id at the end of a global id such as `gid://gitlab/Note/12`.
+priv fn GitLab.rest_id(global_id: str) -> str {
+    if cut_last(global_id, "/") is .Some(parts) { parts.1.clone() } else { global_id.clone() }
+}
+
+priv fn GitLab.gone(target: Target) -> Failure {
+    GitLab.fatal(.TargetNotFound, "${target.url} is gone: deleted, moved, or no longer visible to glab's account")
+}
+
+priv fn GitLab.decode<T: std.Json>(body: str) -> T fails { Failure } {
+    std.json.decode(body) catch {
+        bad => fail GitLab.transient("unreadable reply from glab: ${bad.format()}"),
+    }
+}
+
+priv fn GitLab.transient(message: str) -> Failure {
+    Failure.transient(.GitLab, message)
+}
+
+priv fn GitLab.fatal(kind: ErrorKind, message: str) -> Failure {
+    Failure.fatal(.GitLab, kind, message)
+}

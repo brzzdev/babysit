@@ -1,0 +1,366 @@
+namespace babysit
+
+const GITHUB_HOST: str = "github.com"
+/// Where GitHub serves SSH over port 443, for networks that block port 22.
+const GITHUB_SSH_HOST: str = "ssh.github.com"
+const GITLAB_HOST: str = "gitlab.com"
+const PASS_THE_URL: str = "pass the target's URL instead"
+/// The git config key, under a remote, where `gh repo set-default` records its choice.
+const GH_RESOLVED_KEY: str = "gh-resolved"
+/// The legacy git config key, under a remote, where glab records its base repository.
+const GLAB_RESOLVED_KEY: str = "glab-resolved"
+/// The resolution value naming the remote itself as the project, or prefixing another's path.
+const RESOLVED_BASE: str = "base"
+/// The prefix of a legacy glab resolution naming the push repository instead of the base.
+const RESOLVED_HEAD: str = "head"
+
+pub enum LocateError {
+    /// `forge` is `.None` for a failure before any forge call.
+    Fatal { forge: Option<Forge>, kind: ErrorKind, message: str }
+    /// The run's deadline killed a call.
+    TimedOut
+    Usage(str)
+}
+
+/// Works out which project a name means and which forge its host belongs to, asking each host's
+/// CLIs at most once per run.
+pub struct Locator {
+    priv claims: Map<str, Claim>
+    priv deadline: Option<Time>
+}
+
+/// Which CLIs hold a token for a host.
+@derive(Copy, Eq)
+priv enum Claim {
+    Both
+    GitHub
+    GitLab
+    Neither
+}
+
+priv struct Remote {
+    /// The host, with the port of an HTTP(S) URL but not of an SSH one.
+    authority: str
+    name: str
+    path: str
+}
+
+pub fn Locator.new(deadline: Option<Time>) -> Locator {
+    Locator { claims: Map.new(), deadline }
+}
+
+pub fn Locator.locate(mut l: Locator, name: Name) -> Reference needs { Commands } fails { LocateError } {
+    match name {
+        .Checkout { given, number, prefix } => locate_in_checkout(mut l, given, number, prefix)?,
+        .Url(reference) => reference.clone(),
+    }
+}
+
+/// Which CLIs claim `authority`, asking gh by its bare host and glab by the whole authority.
+priv fn Locator.claim(mut l: Locator, authority: str) -> Claim needs { Commands } fails { LocateError } {
+    let host = without_port(authority)
+    if std.text.eq_ignore_ascii_case(host, GITHUB_HOST) {
+        return .GitHub
+    }
+    if std.text.eq_ignore_ascii_case(host, GITLAB_HOST) {
+        return .GitLab
+    }
+    if l.claims.get_cloned(authority) is .Some(claim) {
+        return claim
+    }
+    let github = holds_token("gh", ["auth", "token", "--hostname", host], l.deadline)?
+    let gitlab = holds_token("glab", ["config", "get", "token", "--host", authority.clone()], l.deadline)?
+    let claim: Claim = match (github, gitlab) {
+        (true, true) => .Both,
+        (true, false) => .GitHub,
+        (false, true) => .GitLab,
+        (false, false) => .Neither,
+    }
+    l.claims.insert(authority.clone(), claim)
+    claim
+}
+
+priv fn holds_token(cli: str, args: Vec<str>, deadline: Option<Time>) -> bool needs { Commands } fails { LocateError } {
+    let .Some(output) = run_local(cli, args, deadline)? else { return false }
+    output.code == .Some(0) && !output.stdout.trim().is_empty()
+}
+
+/// The project `gh pr view` or `glab mr view` would use: the default its CLI recorded, else the
+/// only remote on that forge.
+priv fn locate_in_checkout(mut l: Locator, given: str, number: u64, prefix: Prefix) -> Reference needs { Commands } fails { LocateError } {
+    let .Some(listing) = run_local("git", ["remote", "-v"], l.deadline)? else {
+        fail .Fatal { forge: .None, kind: .CliMissing, message: "git is not installed or not on PATH" }
+    }
+    if listing.code != .Some(0) {
+        fail misused(given, "needs a git checkout")
+    }
+    let github: Vec<Remote> = []
+    let gitlab: Vec<Remote> = []
+    let unclaimed: Vec<str> = []
+    for remote in parse_remotes(listing.stdout) {
+        match l.claim(remote.authority)? {
+            .Both => fail .Fatal {
+                forge: .None,
+                kind: .Auth,
+                message: "both gh and glab hold a token for ${remote.authority}, so its forge is unknown; $PASS_THE_URL",
+            },
+            .GitHub => github.push(remote.clone()),
+            .GitLab => gitlab.push(remote.clone()),
+            .Neither => if !unclaimed.contains(remote.authority) { unclaimed.push(remote.authority.clone()) },
+        }
+    }
+    if !github.is_empty() && !gitlab.is_empty() {
+        fail misused(given, "is ambiguous in a checkout with GitHub and GitLab remotes")
+    }
+    if prefix == .Bang && !github.is_empty() {
+        fail misused(given, "names a GitLab merge request, in a checkout with only GitHub remotes")
+    }
+    let on_gitlab = prefix == .Bang || !gitlab.is_empty()
+    let forge: Forge = if on_gitlab { .GitLab } else { .GitHub }
+    // GitHub numbers pull requests as issues, and resolving one says which it is.
+    let kind: TargetKind = if prefix == .Bang { .ChangeRequest } else { .Issue }
+    let remotes = if on_gitlab { gitlab } else { github }
+    let (host, project) = choose_project(given, forge, remotes, unclaimed, l.deadline)?
+    Reference { forge, given: given.clone(), host, locus: .Numbered { kind, number, project } }
+}
+
+/// The host and project path of the remote `forge`'s CLI recorded as the default, else of the
+/// only one of `remotes`.
+priv fn choose_project(given: str, forge: Forge, remotes: Vec<Remote>, unclaimed: Vec<str>, deadline: Option<Time>) -> (str, str) needs { Commands } fails { LocateError } {
+    let on_github = forge == .GitHub
+    let forge_name = if on_github { "GitHub" } else { "GitLab" }
+    let chosen_by = if on_github { "`gh repo set-default`" } else { "glab's base repository choice" }
+    let key = if on_github { GH_RESOLVED_KEY.clone() } else { "$GLAB_RESOLVED_KEY(-base)?" }
+    let pattern = "^remote\\..*\\.$key$$"
+    let resolved = match run_local("git", ["config", "--get-regexp", pattern], deadline)? {
+        .Some(output) => output.stdout.clone(),
+        .None => "",
+    }
+    let recorded = if on_github { gh_default(resolved) } else { glab_default(resolved) }
+    let chosen: u64 = 0
+    if recorded is .Some(choice) {
+        let .Some(at) = remotes.find_index({ remote => remote.name == choice.0 }) else {
+            fail misused(given, "can't use $chosen_by remote `${choice.0}`, which isn't on a $forge_name host")
+        }
+        chosen = at
+    } else {
+        if remotes.is_empty() && unclaimed.is_empty() {
+            fail misused(given, "needs a checkout with a $forge_name remote")
+        }
+        if remotes.is_empty() {
+            let cli = if on_github { "gh" } else { "glab" }
+            let hosts = std.text.join(unclaimed, ", ")
+            fail .Usage("`$given` needs a checkout with a $forge_name remote, and neither gh nor glab holds a token for $hosts; log in with `$cli auth login --hostname <host>`")
+        }
+        if remotes.len() > 1 {
+            fail misused(given, "is ambiguous with several $forge_name remotes and no $chosen_by")
+        }
+    }
+    let path = remotes[chosen].path.clone()
+    if recorded is .Some(choice) && choice.1 != RESOLVED_BASE {
+        path = choice.1.clone()
+    }
+    if !is_project_path(forge, path) {
+        fail misused(given, "can't use the remote project `$path`")
+    }
+    let authority = remotes[chosen].authority.clone()
+    (if on_github { without_port(authority) } else { authority }, path)
+}
+
+priv fn misused(given: str, reason: str) -> LocateError {
+    .Usage("`$given` $reason; $PASS_THE_URL")
+}
+
+/// Runs a local command; `.None` when the program isn't installed.
+priv fn run_local(program: str, args: Vec<str>, deadline: Option<Time>) -> Option<CommandOutput> needs { Commands } fails { LocateError } {
+    let output = run_command(program, args, deadline) catch {
+        CommandError.Deadline => fail .TimedOut,
+        CommandError.CallLimit => fail .Fatal {
+            forge: .None,
+            kind: .PollFailed,
+            message: "$program did not answer within ${CALL_LIMIT_SECONDS}s",
+        },
+        CommandError.Io(kind) if kind is .NotFound => return .None,
+        CommandError.Io(kind) => fail .Fatal {
+            forge: .None,
+            kind: .PollFailed,
+            message: "could not run $program: ${io_reason(kind)}",
+        },
+    }
+    if output.code == .Some(EXIT_NOT_FOUND) { .None } else { .Some(output) }
+}
+
+/// Fails a resolution that followed a redirect onto another host.
+pub fn check_host(given: str, reference: Reference, target: Target) fails { Failure } {
+    if is_on_host(target.url, reference.host) {
+        return
+    }
+    fail Failure.fatal(
+        reference.forge,
+        .TargetNotFound,
+        "`$given` resolves to ${target.url}, on another host, and babysit never takes a redirect across hosts; pass that URL instead",
+    )
+}
+
+/// The host of a web URL such as `https://github.com/o/r/pull/1`, or nothing off one.
+pub fn url_host(url: str) -> str {
+    let .Some(parts) = cut(url, "://") else { return "" }
+    std.text.split(parts.1, "/")[0].clone()
+}
+
+pub fn is_on_host(url: str, host: str) -> bool {
+    url.contains("://") && std.text.eq_ignore_ascii_case(url_host(url), host)
+}
+
+/// The remote name and `gh-resolved` value `gh repo set-default` last recorded.
+priv fn gh_default(resolved: str) -> Option<(str, str)> {
+    let last: Option<(str, str)> = .None
+    for line in resolved.lines() {
+        let .Some(pair) = cut(line, " ") else { continue }
+        let .Some(remote_key) = without_prefix(pair.0, "remote.") else { continue }
+        if without_suffix(remote_key, ".$GH_RESOLVED_KEY") is .Some(name) {
+            last = .Some((name.clone(), pair.1.clone()))
+        }
+    }
+    last
+}
+
+/// The remotes in `git remote -v` output, each at its fetch URL, or its last push URL where only
+/// that names an `owner/repo` project.
+priv fn parse_remotes(listing: str) -> Vec<Remote> {
+    let lines = listing.lines()
+    let remotes: Vec<Remote> = []
+    for line in lines {
+        let .Some(fetch) = remote_url(line, " (fetch)") else { continue }
+        let push_url: Option<str> = .None
+        for other in lines {
+            if remote_url(other, " (push)") is .Some(push) && push.0 == fetch.0 {
+                push_url = .Some(push.1.clone())
+            }
+        }
+        let fetched = split_remote_url(fetch.1)
+        let pushed: Option<(str, str)> = if push_url is .Some(url) { split_remote_url(url) } else { .None }
+        let prefers_pushed = fetched.is_none() || !names_project(fetched) && names_project(pushed)
+        let .Some(located) = if prefers_pushed { pushed } else { fetched } else { continue }
+        remotes.push(Remote { authority: located.0.clone(), name: fetch.0.clone(), path: located.1.clone() })
+    }
+    remotes
+}
+
+priv fn names_project(located: Option<(str, str)>) -> bool {
+    located is .Some(parts) && is_project_path(.GitHub, parts.1)
+}
+
+/// A `git remote -v` line's remote name and URL, when it lists the URL for `direction`. A partial
+/// clone's filter follows the direction, as in `(fetch) [blob:none]`.
+priv fn remote_url(line: str, direction: str) -> Option<(str, str)> {
+    let .Some(named) = cut(line, "\t") else { return .None }
+    let .Some(directed) = cut_last(named.1, direction) else { return .None }
+    if !directed.1.is_empty() && !directed.1.starts_with(" [") {
+        return .None
+    }
+    .Some((named.0.clone(), directed.0.clone()))
+}
+
+priv struct Resolution {
+    remote: str
+    key: str
+    value: str
+}
+
+/// The remote name and project glab resolved the base repository to: the first remote in glab's
+/// order with a resolution, its `-base` key before the legacy one.
+priv fn glab_default(resolved: str) -> Option<(str, str)> {
+    let resolutions: Vec<Resolution> = []
+    let names: Vec<str> = []
+    for line in resolved.lines() {
+        let .Some(pair) = cut(line, " ") else { continue }
+        let .Some(remote_key) = without_prefix(pair.0, "remote.") else { continue }
+        let .Some(parts) = cut_last(remote_key, ".") else { continue }
+        resolutions.push(Resolution {
+            remote: parts.0.clone(),
+            key: parts.1.clone(),
+            value: pair.1.clone(),
+        })
+        if !names.contains(parts.0) {
+            names.push(parts.0.clone())
+        }
+    }
+    names.sort_by { a, b => glab_remote_rank(b).cmp(glab_remote_rank(a)) }
+    for name in names {
+        let project = based(resolution_at(resolutions, name, "$GLAB_RESOLVED_KEY-base"))
+        if project.is_none() {
+            let legacy = resolution_at(resolutions, name, GLAB_RESOLVED_KEY)
+            project = based(legacy)
+            if project.is_none() && legacy is .Some(value) && !value.starts_with(RESOLVED_HEAD) {
+                project = .Some(value.clone())
+            }
+        }
+        if project is .Some(project) {
+            return .Some((name.clone(), project.clone()))
+        }
+    }
+    .None
+}
+
+priv fn resolution_at(resolutions: Vec<Resolution>, remote: str, key: str) -> Option<str> {
+    let .Some(at) = resolutions.find_index({ r => r.remote == remote && r.key == key }) else {
+        return .None
+    }
+    .Some(resolutions[at].value.clone())
+}
+
+/// `base`, or the project path after `base:`.
+priv fn based(value: Option<str>) -> Option<str> {
+    let .Some(given) = value else { return .None }
+    if given == RESOLVED_BASE {
+        return .Some(given.clone())
+    }
+    without_prefix(given, "$RESOLVED_BASE:")
+}
+
+/// Where glab sorts a remote when it looks for a resolution: higher first.
+priv fn glab_remote_rank(name: str) -> u8 {
+    match std.text.ascii_lower_str(name) {
+        "upstream" => 3,
+        "gitlab" => 2,
+        "origin" => 1,
+        _ => 0,
+    }
+}
+
+/// Splits a remote URL, in URL or scp-like form, into its authority and project path. Only an
+/// HTTP(S) URL keeps its port, since an SSH port is the transport's, not the forge's.
+priv fn split_remote_url(url: str) -> Option<(str, str)> {
+    let is_http = false
+    let located: Option<(str, str)> = .None
+    if cut(url, "://") is .Some(parts) {
+        let scheme = std.text.ascii_lower_str(parts.0)
+        is_http = scheme == "http" || scheme == "https"
+        located = cut(parts.1, "/")
+    } else {
+        located = cut(url, ":")
+        if located is .Some(parts) && parts.0.contains("/") { return .None }
+    }
+    let .Some(located) = located else { return .None }
+    let authority = located.0.clone()
+    if cut_last(authority, "@") is .Some(parts) {
+        authority = parts.1.clone()
+    }
+    if !is_http {
+        authority = without_port(authority)
+        if std.text.eq_ignore_ascii_case(authority, GITHUB_SSH_HOST) {
+            authority = GITHUB_HOST.clone()
+        }
+    }
+    let path = std.text.trim_matches(located.1, "/")
+    path = without_suffix(path, ".git") ?? path
+    if !is_authority(authority) || path.is_empty() {
+        return .None
+    }
+    .Some((authority, path))
+}
+
+priv fn without_port(authority: str) -> str {
+    if cut(authority, ":") is .Some(parts) { parts.0.clone() } else { authority.clone() }
+}

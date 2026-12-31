@@ -1,0 +1,111 @@
+namespace babysit
+
+const ABSENT_CI_WORDS: [str; 2] = ["false", "true"]
+const ABSENT_CI: [bool; 2] = [false, true]
+const MERGE_WORDS: [str; 3] = ["behind", "clean", "conflicted"]
+const MERGES: [Merge; 3] = [.Behind, .Clean, .Conflicted]
+const TARGET_STATE_WORDS: [str; 3] = ["closed", "merged", "open"]
+const TARGET_STATES: [TargetState; 3] = [.Closed, .Merged, .Open]
+
+/// A caller's test on a target's current summary: terms that must all hold.
+pub struct Condition {
+    priv terms: Vec<ConditionTerm>
+}
+
+/// One `field=value[,value…]` term, holding when the summary's field is one of its values.
+priv enum ConditionTerm {
+    AbsentCi(Vec<bool>)
+    Colour(Vec<Colour>)
+    Merge(Vec<Merge>)
+    State(Vec<TargetState>)
+    UnresolvedThreads(Vec<u64>)
+}
+
+pub fn Condition.parse(given: str) -> Condition fails { Invalid } {
+    let names: Vec<str> = []
+    let terms: Vec<ConditionTerm> = []
+    for word in split_words(given)? {
+        let .Some(pair) = cut(word, "=") else {
+            fail Invalid { reason: "`$word` is not a `field=value` term; a condition takes no kind pattern" }
+        }
+        let term = parse_condition_term(word, pair.0, pair.1)?
+        if names.contains(pair.0) {
+            fail Invalid { reason: "`${pair.0}` appears twice in one condition" }
+        }
+        names.push(pair.0.clone())
+        terms.push(term)
+    }
+    if terms.is_empty() {
+        fail Invalid { reason: "a condition needs a `field=value` term" }
+    }
+    Condition { terms }
+}
+
+priv fn parse_condition_term(word: str, name: str, given: str) -> ConditionTerm fails { Invalid } {
+    if name.contains("\"") {
+        fail outside_a_value(word)
+    }
+    let values = parse_values(word, given)?
+    match name {
+        "absent_ci" => .AbsentCi(parse_known(values, ABSENT_CI_WORDS, ABSENT_CI, name)?),
+        "colour" => .Colour(parse_known(values, COLOUR_WORDS, COLOURS, name)?),
+        "merge" => .Merge(parse_known(values, MERGE_WORDS, MERGES, name)?),
+        "state" => .State(parse_known(values, TARGET_STATE_WORDS, TARGET_STATES, name)?),
+        "unresolved_threads" => {
+            let counts: Vec<u64> = []
+            for value in values {
+                counts.push(parse_count(value)?)
+            }
+            .UnresolvedThreads(counts)
+        },
+        _ => fail Invalid {
+            reason: "`$name` is not a field: use absent_ci, colour, merge, state, or unresolved_threads",
+        },
+    }
+}
+
+priv fn parse_count(value: str) -> u64 fails { Invalid } {
+    if value.is_empty() || !is_digits(value) {
+        fail Invalid { reason: "`$value` is not a whole number" }
+    }
+    std.num.parse_u64(value) catch {
+        _ => fail Invalid { reason: "`$value` is not a thread count: number too large to fit in target type" },
+    }
+}
+
+/// Whether a target of `kind` can meet at least one of `conditions`, or there are none.
+pub fn fit(conditions: Vec<Condition>, kind: TargetKind) -> bool {
+    conditions.is_empty() || conditions.any { condition =>
+        condition.terms.all { term => term.fits(kind) }
+    }
+}
+
+/// Whether `summary` passes at least one of `conditions`.
+pub fn met(conditions: Vec<Condition>, summary: Summary) -> bool {
+    conditions.any { condition => condition.terms.all { term => term.holds(summary) } }
+}
+
+/// Whether a target of `kind` has a summary carrying the term's field.
+priv fn ConditionTerm.fits(t: ConditionTerm, kind: TargetKind) -> bool {
+    match t {
+        .AbsentCi(_) | .Merge(_) | .UnresolvedThreads(_) => kind == .ChangeRequest,
+        .Colour(_) => kind.has_ci(),
+        .State(_) => true,
+    }
+}
+
+priv fn ConditionTerm.holds(t: ConditionTerm, summary: Summary) -> bool {
+    match t {
+        .AbsentCi(values) => summary.change is .Some(change) && values.contains(change.absent_ci),
+        .Colour(colours) => {
+            summary.ci is .Some(ci) && ci.colour is .Some(colour) && colours.contains(colour)
+        },
+        .Merge(merges) => {
+            summary.change is .Some(change) && change.merge is .Some(merge) && merges.contains(merge)
+        },
+        .State(states) => states.contains(summary.state),
+        .UnresolvedThreads(counts) => {
+            summary.change is .Some(change) && counts.contains(change.unresolved_threads)
+        },
+    }
+}

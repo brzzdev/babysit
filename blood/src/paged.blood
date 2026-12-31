@@ -1,0 +1,89 @@
+namespace babysit
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Connection<T> {
+    pub nodes: Vec<T>
+    pub page_info: PageInfo
+}
+
+@derive(std.Json)
+pub struct Nodes<T> {
+    pub nodes: Vec<T>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PageInfo {
+    pub end_cursor: Option<str>
+    pub has_next_page: bool
+}
+
+/// One connection paged to its end across the queries of a poll, its `$<name>After` variable
+/// asking for the next page and its `$<name>` one skipping it once done.
+pub struct Paged<T> {
+    priv forge: Forge
+    priv name: str
+    pub nodes: Vec<T>
+    priv page: Page
+}
+
+priv enum Page {
+    First
+    After(str)
+    Done
+}
+
+pub fn Paged.new<T>(forge: Forge, name: str) -> Paged<T> {
+    Paged { forge, name: name.clone(), nodes: [], page: .First }
+}
+
+/// Marks the connection finished without fetching it.
+pub fn Paged.finish<T>(mut p: Paged<T>) {
+    p.page = .Done
+}
+
+pub fn Paged.done<T>(p: Paged<T>) -> bool {
+    p.page is .Done
+}
+
+/// Adds the query variable that asks for the next page, or that skips a finished connection.
+pub fn Paged.ask<T>(p: Paged<T>, mut variables: Vec<str>) {
+    match p.page {
+        .First => {},
+        .After(cursor) => {
+            variables.push("-f")
+            variables.push("${p.name}After=$cursor")
+        },
+        .Done => {
+            variables.push("-F")
+            variables.push("${p.name}=false")
+        },
+    }
+}
+
+pub fn Paged.take<T>(mut p: Paged<T>, move answered: Option<Connection<T>>) fails { Failure } {
+    if p.page is .Done {
+        return
+    }
+    let .Some(connection) = answered else {
+        fail Failure.transient(p.forge, "the ${p.name} connection came back null")
+    }
+    let Connection { nodes, page_info } = connection
+    p.nodes.append_move(move nodes)
+    if !page_info.has_next_page {
+        p.page = .Done
+        return
+    }
+    let .Some(cursor) = page_info.end_cursor else {
+        fail Failure.transient(p.forge, "the ${p.name} connection has a next page but no cursor")
+    }
+    p.page = .After(cursor)
+}
+
+/// Fails a poll whose head moved between two of its pages.
+pub fn same_head(forge: Forge, first: str, page: str) fails { Failure } {
+    if first != page {
+        fail Failure.transient(forge, "the head moved from $first to $page between pages")
+    }
+}

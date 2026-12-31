@@ -1,0 +1,270 @@
+namespace babysit
+
+/// The domain every Slack workspace host sits under.
+const SLACK_DOMAIN: str = ".slack.com"
+/// The digits after the dot in a Slack `ts`.
+const SLACK_TS_MICROS: u64 = 6
+
+/// Text a caller got wrong, and why.
+pub struct Invalid {
+    pub reason: str
+}
+
+/// A target as the caller named it.
+pub enum Name {
+    /// `#<n>` or `!<n>`, meaning the project the current checkout points at.
+    Checkout { given: str, number: u64, prefix: Prefix }
+    Url(Reference)
+}
+
+/// What a checkout reference's prefix says the number names.
+@derive(Copy, Eq)
+pub enum Prefix {
+    /// `!`: a GitLab merge request.
+    Bang
+    /// `#`: a GitHub pull request or issue, or a GitLab issue.
+    Hash
+}
+
+pub fn Name.given(n: Name) -> str {
+    match n {
+        .Checkout { given, .. } => given.clone(),
+        .Url(reference) => reference.given.clone(),
+    }
+}
+
+/// A target on a known host.
+pub struct Reference {
+    pub forge: Forge
+    pub given: str
+    /// The host, with its port where a GitLab URL names one.
+    pub host: str
+    pub locus: Locus
+}
+
+/// Where on its host a reference points.
+pub enum Locus {
+    /// A pull request, merge request, issue, job, or pipeline in a project. A GitHub issue's
+    /// `kind` may turn out to be a pull request, and `project` is its full path.
+    Numbered { kind: TargetKind, number: u64, project: str }
+    /// A Slack thread: its channel id and its parent message's `ts`.
+    SlackThread { channel: str, ts: str }
+}
+
+pub fn Name.parse(given: str) -> Name fails { Invalid } {
+    if without_prefix(given, "#") is .Some(number) {
+        return .Checkout { given: given.clone(), number: parse_number(number, given)?, prefix: .Hash }
+    }
+    if without_prefix(given, "!") is .Some(number) {
+        return .Checkout { given: given.clone(), number: parse_number(number, given)?, prefix: .Bang }
+    }
+    .Url(Reference.parse(given)?)
+}
+
+pub fn Reference.parse(given: str) -> Reference fails { Invalid } {
+    let invalid = "`$given` is not a GitHub pull request or issue, GitLab merge request, issue, job, or pipeline, or Slack thread, URL"
+    let secure = without_prefix(given, "https://")
+    let .Some(rest) = if secure.is_some() { secure } else { without_prefix(given, "http://") } else {
+        fail Invalid { reason: invalid }
+    }
+    if parse_slack_thread(given, rest)? is .Some(reference) {
+        return reference.clone()
+    }
+    if rest.contains("?") || rest.contains("#") {
+        fail Invalid { reason: "`$given` must not carry a query or fragment" }
+    }
+    let segments = std.text.split(rest, "/")
+    let .Some(route) = route_of(segments) else {
+        fail Invalid { reason: invalid }
+    }
+    let host = segments[0].clone()
+    let project = std.text.join(segments.slice(1, route.project_end), "/")
+    if !is_authority(host) || !is_project_path(route.forge, project) {
+        fail Invalid { reason: invalid }
+    }
+    if route.forge == .GitHub && host.contains(":") {
+        fail Invalid { reason: "`$given` names a port, and gh can't reach a GitHub host through one" }
+    }
+    Reference {
+        forge: route.forge,
+        given: given.clone(),
+        host,
+        locus: .Numbered {
+            kind: route.kind,
+            number: parse_number(segments[segments.len() - 1], given)?,
+            project,
+        },
+    }
+}
+
+/// What a URL's path names, its project being the segments from 1 up to `project_end`.
+@derive(Copy)
+priv struct Route {
+    forge: Forge
+    kind: TargetKind
+    project_end: u64
+}
+
+priv fn route_of(segments: Vec<str>) -> Option<Route> {
+    let count = segments.len()
+    if count >= 6 && segments[count - 3] == "-" {
+        let kind: TargetKind = match segments[count - 2] {
+            "issues" | "work_items" => .Issue,
+            "jobs" => .Job,
+            "merge_requests" => .ChangeRequest,
+            "pipelines" => .Pipeline,
+            _ => return .None,
+        }
+        // `groups/` is a reserved GitLab route for group-level pages, never a project.
+        if kind != .ChangeRequest && segments[1] == "groups" {
+            return .None
+        }
+        return .Some(Route { forge: .GitLab, kind, project_end: count - 3 })
+    }
+    if count != 5 {
+        return .None
+    }
+    match segments[3] {
+        "issues" => .Some(Route { forge: .GitHub, kind: .Issue, project_end: 3 }),
+        "pull" => .Some(Route { forge: .GitHub, kind: .ChangeRequest, project_end: 3 }),
+        _ => .None,
+    }
+}
+
+/// A Slack permalink, `https://<workspace>.slack.com/archives/<channel>/p<ts>`, where a reply's
+/// `?thread_ts=<parent ts>&cid=<channel>` names the thread it belongs to; `.None` off Slack.
+priv fn parse_slack_thread(given: str, rest: str) -> Option<Reference> fails { Invalid } {
+    let located = cut(rest, "/") ?? (rest.clone(), "")
+    let host = std.text.ascii_lower_str(located.0)
+    if !host.ends_with(SLACK_DOMAIN) {
+        return .None
+    }
+    let invalid = "`$given` is not a Slack thread permalink"
+    if !is_authority(host) || host.contains(":") {
+        fail Invalid { reason: invalid }
+    }
+    if located.1.contains("#") {
+        fail Invalid { reason: "`$given` must not carry a fragment" }
+    }
+    let queried = cut(located.1, "?") ?? (located.1.clone(), "")
+    let segments = std.text.split(queried.0, "/")
+    if segments.len() != 3 || segments[0] != "archives" || !is_channel(segments[1]) {
+        fail Invalid { reason: invalid }
+    }
+    let channel = segments[1].clone()
+    let .Some(digits) = without_prefix(segments[2], "p") else {
+        fail Invalid { reason: invalid }
+    }
+    let .Some(message_ts) = permalink_ts(digits) else {
+        fail Invalid { reason: invalid }
+    }
+    let thread_ts: Option<str> = .None
+    let cid_seen = false
+    for parameter in std.text.split(queried.1, "&") {
+        if parameter.is_empty() {
+            continue
+        }
+        let pair = cut(parameter, "=") ?? ("", "")
+        if pair.0 == "thread_ts" && thread_ts.is_none() && is_ts(pair.1) {
+            thread_ts = .Some(pair.1.clone())
+        } else if pair.0 == "cid" && !cid_seen && pair.1 == channel {
+            cid_seen = true
+        } else {
+            fail Invalid { reason: "`$given` may carry only a reply's `thread_ts` and its own channel as `cid`" }
+        }
+    }
+    .Some(Reference {
+        forge: .Slack,
+        given: given.clone(),
+        host,
+        locus: .SlackThread { channel, ts: thread_ts ?? message_ts },
+    })
+}
+
+priv fn is_channel(channel: str) -> bool {
+    let bytes: [u8] = channel
+    for byte in bytes {
+        if !std.text.is_ascii_upper(byte) && !std.text.is_ascii_digit(byte) { return false }
+    }
+    !channel.is_empty()
+}
+
+/// The `ts` a permalink's `p<digits>` spells without its dot, which falls before the last six.
+priv fn permalink_ts(digits: str) -> Option<str> {
+    if !is_digits(digits) || digits.len() < SLACK_TS_MICROS {
+        return .None
+    }
+    let split = digits.len() - SLACK_TS_MICROS
+    let ts = "${digits[0..split]}.${digits[split..]}"
+    if is_ts(ts) { .Some(ts) } else { .None }
+}
+
+/// A Slack message timestamp: whole seconds, a dot, then six digits.
+priv fn is_ts(ts: str) -> bool {
+    let .Some(parts) = cut(ts, ".") else { return false }
+    let seconds_valid = !parts.0.is_empty() && is_digits(parts.0) && !parts.0.starts_with("0")
+    seconds_valid && is_digits(parts.1) && parts.1.len() == SLACK_TS_MICROS
+}
+
+/// A decimal number from 1 up, never zero-padded.
+priv fn parse_number(number: str, given: str) -> u64 fails { Invalid } {
+    let invalid = "`$number` in `$given` is not a number from 1 up, without leading zeros"
+    if number.is_empty() || number.starts_with("0") || !is_digits(number) {
+        fail Invalid { reason: invalid }
+    }
+    std.num.parse_u64(number) catch { _ => fail Invalid { reason: invalid } }
+}
+
+/// Dot-separated labels of letters, digits and inner hyphens, then an optional `:` and a decimal
+/// port from 1 to 65535.
+pub fn is_authority(authority: str) -> bool {
+    let host = authority.clone()
+    if cut(authority, ":") is .Some(parts) {
+        host = parts.0.clone()
+        if !is_port(parts.1) { return false }
+    }
+    for label in std.text.split(host, ".") {
+        if !is_label(label) { return false }
+    }
+    true
+}
+
+priv fn is_port(port: str) -> bool {
+    if port.is_empty() || !is_digits(port) {
+        return false
+    }
+    let number = std.num.parse_u16(port) catch { Malformed { .. } | std.Overflow { .. } => return false }
+    number != 0
+}
+
+priv fn is_label(label: str) -> bool {
+    let bytes: [u8] = label
+    for byte in bytes {
+        if !std.text.is_ascii_alnum(byte) && byte != '-' { return false }
+    }
+    !label.is_empty() && !label.starts_with("-") && !label.ends_with("-")
+}
+
+/// A project's full path on `forge`: `owner/repo` on GitHub, one or more groups then the project
+/// on GitLab.
+pub fn is_project_path(forge: Forge, path: str) -> bool {
+    let segments = std.text.split(path, "/")
+    let counted = match forge {
+        .GitHub => segments.len() == 2,
+        .GitLab => segments.len() >= 2,
+        .Slack => false,
+    }
+    for segment in segments {
+        if !is_name(segment) { return false }
+    }
+    counted
+}
+
+/// An owner or repository name, never `.` or `..`.
+priv fn is_name(segment: str) -> bool {
+    let bytes: [u8] = segment
+    for byte in bytes {
+        if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '_' && byte != '.' { return false }
+    }
+    !segment.is_empty() && segment != "." && segment != ".."
+}

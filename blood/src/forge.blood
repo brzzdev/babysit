@@ -1,0 +1,314 @@
+namespace babysit
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Forge {
+    GitHub
+    GitLab
+    Slack
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ErrorKind {
+    Auth
+    CliMissing
+    ConditionUnfit
+    LockHeld
+    PollFailed
+    SnapshotIo
+    TargetNotFound
+}
+
+pub struct Target {
+    pub forge: Forge
+    pub forge_id: str
+    pub host: str
+    pub kind: TargetKind
+    /// The forge-reported web URL: the target's identity for the run.
+    pub url: str
+}
+
+@derive(Copy, Eq)
+pub enum TargetKind {
+    /// A GitHub pull request or GitLab merge request.
+    ChangeRequest
+    /// An issue, or a Slack thread, which has only comments.
+    Issue
+    /// A GitLab job, bridges included.
+    Job
+    /// A GitLab pipeline.
+    Pipeline
+}
+
+/// Whether the target has a CI colour.
+pub fn TargetKind.has_ci(k: TargetKind) -> bool {
+    k != .Issue
+}
+
+pub enum Failure {
+    Fatal { forge: Forge, kind: ErrorKind, message: str }
+    RateLimited { forge: Forge, hints: Hints }
+    /// The run's deadline killed the call.
+    TimedOut
+    Transient { forge: Forge, hints: Hints, message: str }
+}
+
+/// How the forge asks to be paced, read off its replies, its waits in seconds.
+@derive(Copy, Eq)
+pub struct Hints {
+    pub poll_interval: Option<u64> = .None
+    /// When the host's spent quota refills.
+    pub reset: Option<Time> = .None
+    pub retry_after: Option<u64> = .None
+}
+
+pub fn Failure.fatal(forge: Forge, kind: ErrorKind, message: str) -> Failure {
+    .Fatal { forge, kind, message: message.clone() }
+}
+
+pub fn Failure.transient(forge: Forge, message: str) -> Failure {
+    .Transient { forge, hints: Hints {}, message: message.clone() }
+}
+
+/// The failure with `hints` folded in, where it is to be retried.
+pub fn Failure.paced(move f: Failure, hints: Hints) -> Failure {
+    match f {
+        .Transient { forge, hints: own, message } => .Transient {
+            forge,
+            hints: own.merge(hints),
+            message: message.clone(),
+        },
+        _ => f,
+    }
+}
+
+/// The stricter of the two for each hint, across the calls of one poll.
+pub fn Hints.merge(a: Hints, b: Hints) -> Hints {
+    Hints {
+        poll_interval: larger(a.poll_interval, b.poll_interval),
+        reset: larger(a.reset, b.reset),
+        retry_after: larger(a.retry_after, b.retry_after),
+    }
+}
+
+/// The larger of two options, any value counting as more than none.
+pub fn larger<T: Copy + Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => if x < y { b } else { a },
+        (.Some(_), .None) => a,
+        _ => b,
+    }
+}
+
+/// Runs a forge's CLI, failing where it is missing, can't start, or was killed at a limit.
+pub fn run_cli(forge: Forge, cli: str, args: Vec<str>, deadline: Option<Time>) -> CommandOutput needs { Commands } fails { Failure } {
+    let output = run_command(cli, args, deadline) catch {
+        CommandError.Deadline => fail .TimedOut,
+        CommandError.CallLimit => {
+            fail Failure.transient(forge, "$cli did not answer within ${CALL_LIMIT_SECONDS}s")
+        },
+        CommandError.Io(kind) if kind is .NotFound => {
+            fail Failure.fatal(forge, .CliMissing, "$cli is not installed or not on PATH")
+        },
+        CommandError.Io(kind) => {
+            fail Failure.transient(forge, "could not run $cli: ${io_reason(kind)}")
+        },
+    }
+    if output.code == .Some(EXIT_NOT_FOUND) {
+        fail Failure.fatal(forge, .CliMissing, output.stderr.trim())
+    }
+    output
+}
+
+pub struct Poll {
+    /// `.None` when the head has no CI at all.
+    pub ci: Option<Ci> = .None
+    /// The comments outside any thread.
+    pub comments: Vec<Comment>
+    /// `.None` for an issue, which has no commits.
+    pub head: Option<str> = .None
+    /// `.None` while the forge is still computing it.
+    pub merge: Option<Merge> = .None
+    pub reviews: Vec<Review> = []
+    pub state: TargetState
+    /// When the target entered its state, where the forge records it.
+    pub state_changed_at: Option<str> = .None
+    pub state_changed_by: Option<Account> = .None
+    pub threads: Vec<Thread> = []
+    pub url: str
+}
+
+/// A poll as last evaluated, with what has been reported about it.
+pub struct Snapshot {
+    pub poll: Poll
+    pub reported: Reported
+}
+
+pub struct Reported {
+    /// The snapshot's head's absence clock, or that `ci.absent` reported the head.
+    pub absence: Option<Absence> = .None
+    /// The colour reported for the snapshot's head, kept only while its CI stays settled.
+    pub colour: Option<Colour> = .None
+    /// The last known mergeability, frozen while the target isn't open.
+    pub merge: Option<Merge> = .None
+    /// The head `merge` was last known for, which a push leaves behind until the forge recomputes.
+    pub merge_head: Option<str> = .None
+    /// Whether the head's CI was last seen red with a check pending, its finish yet to report.
+    pub red_unfinished: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Absence {
+    Reported
+    /// When the head's current clock started, in seconds since the Unix epoch.
+    Since(u64)
+}
+
+/// The current head's checks.
+pub struct Ci {
+    pub checks: Vec<Check>
+    /// Whether every required check is visible, so a missing one can't pass for green.
+    pub required_known: bool
+}
+
+pub struct Check {
+    pub assessment: Assessment
+    /// The forge's own word for the check's outcome or status.
+    pub conclusion: str
+    pub deciding: bool
+    pub job_id: Option<str>
+    pub name: str
+    pub url: Option<str>
+}
+
+@derive(Copy, Eq)
+pub enum Assessment {
+    Failed
+    Passed
+    Pending
+    /// Settled short of passing until someone acts: amber.
+    Waiting
+}
+
+@derive(Copy, Eq, Ord, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Colour {
+    Amber
+    Green
+    Red
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Merge {
+    /// The forge requires the head to be brought up to date before it merges.
+    Behind
+    Clean
+    Conflicted
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TargetState {
+    Closed
+    Merged
+    Open
+}
+
+@derive(Eq, std.Json)
+pub struct Comment {
+    pub actor: Option<Account>
+    pub at: str
+    pub body: str
+    pub edited_at: Option<str>
+    pub editor: Option<Account>
+    pub id: str
+    /// Where a reply goes, for a comment outside any thread the forge still takes replies to.
+    pub reply_to: Option<str>
+    pub review_id: Option<str>
+    pub url: str
+}
+
+@derive(std.Json)
+pub struct Review {
+    pub actor: Option<Account>
+    /// `.None` where the forge doesn't record when the review was given.
+    pub at: Option<str>
+    pub body: str
+    /// The forge's own id for the review, where it has one.
+    pub forge_id: Option<str>
+    /// Identifies the review across polls.
+    pub id: str
+    /// Whether the review is withdrawn by the forge no longer listing it.
+    pub lapses: bool = false
+    pub state: ReviewState
+    pub url: str
+    pub withdrawn_at: Option<str>
+    pub withdrawn_by: Option<Account>
+}
+
+@derive(Copy, Eq, Ord, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReviewState {
+    Approved
+    ChangesRequested
+    Commented
+    Dismissed
+}
+
+pub struct Thread {
+    pub comments: Vec<Comment>
+    pub id: str
+    /// `.None` for a thread on the target as a whole rather than on a diff.
+    pub position: Option<Position>
+    /// Where a reply goes, in the form the forge's reply call takes.
+    pub reply_to: str
+    pub resolved: bool
+    pub resolved_by: Option<Account>
+    pub url: str
+}
+
+@derive(Eq, Ord)
+pub struct Position {
+    pub line: Option<u64>
+    pub path: str
+}
+
+@derive(Eq)
+pub struct Account {
+    /// `.None` where the forge doesn't say.
+    pub bot: Option<bool>
+    /// The forge's permanent account id, which its JSON leaves out.
+    pub id: Option<str>
+    pub login: str
+}
+
+@derive(std.Json)
+priv struct AccountJson {
+    bot: Option<bool>
+    login: str
+}
+
+impl std.Json for Account {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"bot\":")
+        std.Json.to_json(x.bot, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"login\":")
+        std.json.put_str(mut out, mut at, x.login)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let read: AccountJson = std.Json.from_json_at(bytes, mut at, depth)?
+        Account { bot: read.bot, id: .None, login: read.login }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "an account", found: .Missing }
+    }
+}

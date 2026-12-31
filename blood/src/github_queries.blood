@@ -1,0 +1,372 @@
+namespace babysit
+
+const GITHUB_ISSUE_POLL_QUERY: str = r#"query ($id: ID!, $commentsAfter: String) {
+  node(id: $id) {
+    ... on Issue {
+      state
+      stateChanges: timelineItems(last: 1, itemTypes: [CLOSED_EVENT, REOPENED_EVENT]) {
+        nodes {
+          __typename
+          ... on ClosedEvent {
+            actor {
+              ...author
+            }
+            createdAt
+          }
+          ... on ReopenedEvent {
+            actor {
+              ...author
+            }
+            createdAt
+          }
+        }
+      }
+      comments(first: 100, after: $commentsAfter) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          ...comment
+        }
+      }
+    }
+  }
+}
+
+fragment author on Actor {
+  __typename
+  login
+  ... on Node {
+    id
+  }
+}
+
+fragment comment on Comment {
+  author {
+    ...author
+  }
+  body
+  createdAt
+  editor {
+    ...author
+  }
+  lastEditedAt
+  ... on IssueComment {
+    fullDatabaseId
+    url
+  }
+  ... on PullRequestReviewComment {
+    fullDatabaseId
+    url
+  }
+}
+"#
+
+const GITHUB_POLL_QUERY: str = r#"query (
+  $id: ID!
+  $checks: Boolean = true
+  $checksAfter: String
+  $comments: Boolean = true
+  $commentsAfter: String
+  $dismissals: Boolean = true
+  $dismissalsAfter: String
+  $reviews: Boolean = true
+  $reviewsAfter: String
+  $rules: Boolean = true
+  $rulesAfter: String
+  $suites: Boolean = true
+  $suitesAfter: String
+  $threads: Boolean = true
+  $threadsAfter: String
+) {
+  node(id: $id) {
+    ... on PullRequest {
+      state
+      baseRef {
+        branchProtectionRule {
+          requiredStatusChecks {
+            app {
+              databaseId
+            }
+            context
+          }
+        }
+        refUpdateRule {
+          requiredStatusCheckContexts
+        }
+        rules(first: 100, after: $rulesAfter) @include(if: $rules) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            parameters {
+              ... on RequiredStatusChecksParameters {
+                requiredStatusChecks {
+                  context
+                  integrationId
+                }
+              }
+            }
+          }
+        }
+      }
+      headRefOid
+      mergeable
+      mergeStateStatus
+      mergedAt
+      mergedBy {
+        ...author
+      }
+      stateChanges: timelineItems(last: 1, itemTypes: [CLOSED_EVENT, REOPENED_EVENT]) {
+        nodes {
+          __typename
+          ... on ClosedEvent {
+            actor {
+              ...author
+            }
+            createdAt
+          }
+          ... on ReopenedEvent {
+            actor {
+              ...author
+            }
+            createdAt
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            checkSuites(first: 100, after: $suitesAfter) @include(if: $suites) {
+              pageInfo {
+                hasNextPage
+                endCursor
+              }
+              nodes {
+                checkRuns {
+                  totalCount
+                }
+                conclusion
+                workflowRun {
+                  url
+                  workflow {
+                    name
+                  }
+                }
+              }
+            }
+            oid
+            statusCheckRollup {
+              state
+              contexts(first: 100, after: $checksAfter) @include(if: $checks) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    checkSuite {
+                      app {
+                        databaseId
+                      }
+                      workflowRun {
+                        event
+                        workflow {
+                          databaseId
+                        }
+                      }
+                    }
+                    conclusion
+                    databaseId
+                    detailsUrl
+                    isRequired(pullRequestId: $id)
+                    name
+                    status
+                  }
+                  ... on StatusContext {
+                    context
+                    isRequired(pullRequestId: $id)
+                    state
+                    targetUrl
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      comments(first: 100, after: $commentsAfter) @include(if: $comments) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          ...comment
+        }
+      }
+      dismissals: timelineItems(
+        first: 100
+        after: $dismissalsAfter
+        itemTypes: [REVIEW_DISMISSED_EVENT]
+      ) @include(if: $dismissals) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          ... on ReviewDismissedEvent {
+            actor {
+              ...author
+            }
+            createdAt
+            review {
+              fullDatabaseId
+              state
+            }
+          }
+        }
+      }
+      reviews(first: 100, after: $reviewsAfter) @include(if: $reviews) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          fullDatabaseId
+          author {
+            ...author
+          }
+          state
+          body
+          submittedAt
+          url
+        }
+      }
+      reviewThreads(first: 100, after: $threadsAfter) @include(if: $threads) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          isResolved
+          resolvedBy {
+            ...author
+          }
+          path
+          line
+          comments(first: 100) {
+            ...threadComments
+          }
+        }
+      }
+    }
+  }
+}
+
+fragment author on Actor {
+  __typename
+  login
+  ... on Node {
+    id
+  }
+}
+
+fragment comment on Comment {
+  author {
+    ...author
+  }
+  body
+  createdAt
+  editor {
+    ...author
+  }
+  lastEditedAt
+  ... on IssueComment {
+    fullDatabaseId
+    url
+  }
+  ... on PullRequestReviewComment {
+    fullDatabaseId
+    url
+  }
+}
+fragment threadComments on PullRequestReviewCommentConnection {
+  pageInfo {
+    hasNextPage
+    endCursor
+  }
+  nodes {
+    ...comment
+    pullRequestReview {
+      fullDatabaseId
+      state
+    }
+  }
+}
+"#
+
+const GITHUB_THREAD_COMMENTS_QUERY: str = r#"query ($id: ID!, $commentsAfter: String) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      pullRequest {
+        headRefOid
+      }
+      comments(first: 100, after: $commentsAfter) {
+        ...threadComments
+      }
+    }
+  }
+}
+
+fragment author on Actor {
+  __typename
+  login
+  ... on Node {
+    id
+  }
+}
+
+fragment comment on Comment {
+  author {
+    ...author
+  }
+  body
+  createdAt
+  editor {
+    ...author
+  }
+  lastEditedAt
+  ... on IssueComment {
+    fullDatabaseId
+    url
+  }
+  ... on PullRequestReviewComment {
+    fullDatabaseId
+    url
+  }
+}
+fragment threadComments on PullRequestReviewCommentConnection {
+  pageInfo {
+    hasNextPage
+    endCursor
+  }
+  nodes {
+    ...comment
+    pullRequestReview {
+      fullDatabaseId
+      state
+    }
+  }
+}
+"#
+
+const GITHUB_VIEWER_QUERY: str = r#"query {
+  viewer {
+    id
+  }
+}
+"#

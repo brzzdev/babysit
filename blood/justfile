@@ -1,0 +1,33 @@
+out := justfile_directory() / "../target/blood"
+rust := justfile_directory() / "../target/release/babysit"
+rust_speed := justfile_directory() / "../target/speed"
+
+set default-list
+
+# Benchmark both versions, each built for size and for speed.
+bench: build-all
+  python3 harness/bench.py "Rust, size={{rust}}" "Rust, speed={{rust_speed}}/release/babysit" "Blood, size={{out}}/size" "Blood, speed={{out}}/speed"
+
+# Time cold and incremental builds of both versions.
+bench-builds:
+  python3 harness/build_times.py
+
+# Build both versions for size, as babysit ships.
+build:
+  cargo build --release --locked
+  mkdir -p {{out}}
+  blood build --release --opt z --lto full -o {{out}}/size
+
+# Build both versions for size and for speed.
+build-all: build
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_TARGET_DIR={{rust_speed}} cargo build --release --locked
+  blood build --release --opt 3 --lto full -o {{out}}/speed
+
+# Compare what both versions print, save, and call, or only the groups named.
+compare *groups: build
+  python3 harness/compare.py {{rust}} {{out}}/size {{groups}}
+
+# Typecheck and lint the port.
+lint:
+  blood check
+  blood lint
