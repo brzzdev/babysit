@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -40,6 +42,7 @@ const POLL_QUERY: &str = include_str!("gitlab/poll.graphql");
 const RETARGETED: &str = "retargeted";
 const REVIEW_STATE_REQUESTED_CHANGES: &str = "REQUESTED_CHANGES";
 const REVIEW_STATE_REVIEWED: &str = "REVIEWED";
+const SECOND_PARENTS_UNPOISONED: &str = "nothing panics while holding this lock";
 const STATUS_FORBIDDEN: u16 = 403;
 const STATUS_NOT_FOUND: u16 = 404;
 const STATUS_TOO_MANY_REQUESTS: u16 = 429;
@@ -50,11 +53,16 @@ const VIEWER_QUERY: &str = include_str!("gitlab/viewer.graphql");
 
 pub struct GitLab<'a, E> {
     exec: &'a E,
+    /// By host, project ID, and SHA, and kept for the run, since a commit's parents never change.
+    second_parents: Mutex<HashMap<(String, u64, String), Option<String>>>,
 }
 
 impl<'a, E: Exec> GitLab<'a, E> {
     pub fn new(exec: &'a E) -> Self {
-        Self { exec }
+        Self {
+            exec,
+            second_parents: Mutex::default(),
+        }
     }
 
     /// The reply and its pacing, or the failure, classified from stdout before stderr.
@@ -554,8 +562,7 @@ impl<E: Exec> GitLab<'_, E> {
         )))
     }
 
-    /// Whether `pipeline` ran `head`: on it, or on a merge commit whose second parent it is,
-    /// which only REST lists.
+    /// Whether `pipeline` ran `head`: on it, or on a merge commit whose second parent it is.
     fn built_on(
         &self,
         head: &str,
@@ -571,10 +578,30 @@ impl<E: Exec> GitLab<'_, E> {
         if !pipeline.merged() {
             return Ok(false);
         }
-        let path = format!(
-            "projects/{project_id}/repository/commits/{}?stats=false",
-            pipeline.sha,
-        );
+        let parent = self.second_parent(&pipeline.sha, project_id, host, deadline, hints)?;
+        Ok(parent.as_deref() == Some(head))
+    }
+
+    /// The commit's second parent, which only REST lists.
+    fn second_parent(
+        &self,
+        sha: &str,
+        project_id: u64,
+        host: &str,
+        deadline: Option<SystemTime>,
+        hints: &mut Hints,
+    ) -> Result<Option<String>, Failure> {
+        let key = (host.to_owned(), project_id, sha.to_owned());
+        let known = self
+            .second_parents
+            .lock()
+            .expect(SECOND_PARENTS_UNPOISONED)
+            .get(&key)
+            .cloned();
+        if let Some(parent) = known {
+            return Ok(parent);
+        }
+        let path = format!("projects/{project_id}/repository/commits/{sha}?stats=false");
         // Only the merge request's own absence ends the run.
         let (response, pacing) = self
             .call(&["api", "-i", "--hostname", host, &path], deadline)
@@ -588,10 +615,12 @@ impl<E: Exec> GitLab<'_, E> {
             })?;
         *hints = hints.merge(pacing);
         let commit: Commit = decode(&response.body)?;
-        Ok(commit
-            .parent_ids
-            .get(1)
-            .is_some_and(|parent| parent == head))
+        let parent = commit.parent_ids.into_iter().nth(1);
+        self.second_parents
+            .lock()
+            .expect(SECOND_PARENTS_UNPOISONED)
+            .insert(key, parent.clone());
+        Ok(parent)
     }
 }
 
@@ -1528,6 +1557,40 @@ mod tests {
         let other = include_str!("gitlab/fixtures/commit.http").replace(HEAD, "0ther");
 
         assert_eq!(recorded_ci(&other), None);
+    }
+
+    #[test]
+    fn a_later_poll_looks_up_only_a_new_merge_commit_and_judges_it_against_the_new_head() {
+        const NEW_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        const NEW_MERGE_SHA: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        let commit = include_str!("gitlab/fixtures/commit.http");
+        let first = include_str!("gitlab/fixtures/poll.http");
+        let pushed = first.replace(HEAD, NEW_HEAD);
+        let rerun = pushed
+            .replace("Ci::Pipeline/2967491026", "Ci::Pipeline/2967491027")
+            .replace(MERGE_SHA, NEW_MERGE_SHA);
+        let (lookup, _) = commit_lookup("");
+        let exec = Script::new([
+            graphql("", first),
+            commit_lookup(commit),
+            graphql("", first),
+            graphql("", &pushed),
+            graphql("", &rerun),
+            (
+                lookup.replace(MERGE_SHA, NEW_MERGE_SHA),
+                Ok(Output::exited(0, &commit.replace(HEAD, NEW_HEAD))),
+            ),
+        ]);
+        let gitlab = GitLab::new(&exec);
+        let mut colours = Vec::new();
+
+        for _ in 0..4 {
+            let (poll, _) = gitlab.poll(&target(), None).unwrap();
+            colours.push(poll.ci.and_then(|ci| ci.colour()));
+        }
+
+        let green = Some(Colour::Green);
+        assert_eq!(colours, [green, green, None, green]);
     }
 
     #[test]
