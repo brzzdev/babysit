@@ -10,7 +10,7 @@ use crate::reference::Reference;
 const EXIT_NOT_FOUND: i32 = 127;
 
 /// A forge's view of targets. Every call ends by the run's wall-clock `deadline`, if any.
-pub trait Backend {
+pub trait Backend: Sync {
     fn resolve(
         &self,
         reference: &Reference,
