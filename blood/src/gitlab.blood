@@ -83,7 +83,7 @@ priv fn GitLab.call(args: Vec<str>, deadline: Option<Time>) -> (Response, Hints)
     if quota_spent && response.seconds("ratelimit-reset") is .Some(since_epoch) {
         reset = .Some(Time.from_unix(since_epoch))
     }
-    let hints = Hints { reset, retry_after: response.seconds("retry-after") }
+    let hints = Hints { reset, retry_after: response.seconds(RETRY_AFTER) }
     if response.is_success() {
         return (response, hints)
     }

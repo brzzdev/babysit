@@ -54,7 +54,7 @@ pub fn Slack.poll(target: Target, deadline: Option<Time>) -> (Poll, Hints) needs
     let (channel, parent) = cut(target.forge_id, "/") ?? ("", "")
     let hints = Hints {}
     let comments: Vec<Comment> = []
-    let first_page = true
+    let any_seen = false
     let cursor = ""
     loop {
         let parameters: Vec<str> = ["channel=$channel", "ts=$parent", "limit=$SLACK_PAGE_LIMIT"]
@@ -66,14 +66,15 @@ pub fn Slack.poll(target: Target, deadline: Option<Time>) -> (Poll, Hints) needs
         }
         hints = hints.merge(pacing)
         let Slack.Replies { messages, response_metadata } = page
+        let later_page = any_seen
+        any_seen = any_seen || !messages.is_empty()
         for message in move messages {
             // Every page repeats the parent.
-            let repeated = !first_page && message.ts == parent
+            let repeated = later_page && message.ts == parent
             if !repeated && message.subtype != .Some(SUBTYPE_TOMBSTONE) {
                 comments.push(Slack.comment(target, channel, parent, move message))
             }
         }
-        first_page = false
         cursor = if response_metadata is .Some(metadata) { metadata.next_cursor.clone() ?? "" } else { "" }
         if cursor.is_empty() {
             break
@@ -89,7 +90,7 @@ pub fn Slack.viewer(host: str, deadline: Option<Time>) -> (str, Hints) needs { C
 
 /// The decoded reply to a Web API `method` and its pacing, or the failure.
 priv fn Slack.call<T: std.Json>(host: str, method: str, parameters: Vec<str>, deadline: Option<Time>) -> (T, Hints) needs { Commands } fails { Failure } {
-    if (std.sys.Env.var(TOKEN_VARIABLE) ?? "").is_empty() {
+    if (std.sys.Env.var_bytes(TOKEN_VARIABLE) ?? std.bytes.Bytes.new()).is_empty() {
         fail Slack.fatal(.Auth, "$TOKEN_VARIABLE is not set; export a Slack user token (xoxp-) with the channels:history, groups:history, im:history, and mpim:history scopes")
     }
     let args: Vec<str> = []
@@ -112,7 +113,7 @@ priv fn Slack.call<T: std.Json>(host: str, method: str, parameters: Vec<str>, de
     let .Some(response) = Response.parse(output.stdout) else {
         fail Slack.transient("curl printed no HTTP reply: $reason")
     }
-    let hints = Hints { retry_after: response.seconds("retry-after") }
+    let hints = Hints { retry_after: response.seconds(RETRY_AFTER) }
     if response.status == STATUS_TOO_MANY_REQUESTS {
         fail .RateLimited { forge: .Slack, hints }
     }

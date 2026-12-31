@@ -85,7 +85,7 @@ priv fn drain(mut child: std.sys.IoChild, mut stdout: std.bytes.Bytes, mut stder
 priv fn unforced_environment() -> Option<Vec<str>> needs { std.sys.Env } {
     let forced = false
     for name in TERMINAL_FORCING {
-        forced = forced || std.sys.Env.var(name).is_some()
+        forced = forced || std.sys.Env.var_bytes(name).is_some()
     }
     if !forced {
         return .None

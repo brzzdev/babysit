@@ -511,7 +511,7 @@ priv fn Schedule.new(args: Args, deadline: Option<Time>) -> Schedule {
 
 /// The later of `next` and the end of `host`'s cooldown.
 priv fn Schedule.due(s: Schedule, host: str, next: Time) -> Time {
-    larger(s.cooldown(host).until, .Some(next)) ?? next
+    std.num.max(s.cooldown(host).until ?? next, next)
 }
 
 priv fn Schedule.cooldown(s: Schedule, host: str) -> Cooldown {

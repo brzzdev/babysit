@@ -324,7 +324,7 @@ priv fn GitHub.pacing(response: Response) -> Hints {
     Hints {
         poll_interval: response.seconds("x-poll-interval"),
         reset,
-        retry_after: response.seconds("retry-after"),
+        retry_after: response.seconds(RETRY_AFTER),
     }
 }
 

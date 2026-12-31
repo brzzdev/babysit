@@ -215,7 +215,7 @@ priv fn parse_number(number: str, given: str) -> u64 fails { Invalid } {
     std.num.parse_u64(number) catch { _ => fail Invalid { reason: invalid } }
 }
 
-/// Dot-separated labels of letters, digits and inner hyphens, then an optional `:` and a decimal
+/// Dot-separated labels of letters, digits, and inner hyphens, then an optional `:` and a decimal
 /// port from 1 to 65535.
 pub fn is_authority(authority: str) -> bool {
     let host = authority.clone()

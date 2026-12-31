@@ -7,8 +7,14 @@ const VERSION: u64 = 1
 /// The caller-owned file of baselines, held under a [[SnapshotLock]] while in use.
 pub struct SnapshotFile {
     priv path: str
-    /// In order of their URLs.
-    priv entries: Vec<Entry>
+    /// In order of their keys.
+    priv entries: Vec<KeyedEntry>
+}
+
+/// An entry and the URL the file holds it under, which is its own in every file babysit saves.
+priv struct KeyedEntry {
+    key: str
+    entry: Entry
 }
 
 pub struct Entry {
@@ -108,10 +114,10 @@ pub fn SnapshotFile.read(path: str) -> SnapshotFile needs { std.sys.Fs } fails {
     }
     let ContentsJson { version: _, targets } = contents
     for entry in move targets.into_entries() {
-        let (url, json) = entry
-        file.entries.push(entry_from(path, url, move json)?)
+        let (key, json) = entry
+        file.entries.push(KeyedEntry { key, entry: entry_from(path, move json)? })
     }
-    file.entries.sort_by { a, b => a.url.cmp(b.url) }
+    file.entries.sort_by { a, b => a.key.cmp(b.key) }
     file
 }
 
@@ -122,28 +128,28 @@ priv fn decode_strictly<T: std.Json>(bytes: Vec<u8>) -> T fails { std.json.Bad }
     std.json.decode_bytes(bytes)?
 }
 
-priv fn entry_from(source: str, key: str, move json: EntryJson) -> Entry fails { SnapshotFileError } {
-    let EntryJson { forge_id, url: _, snapshot } = json
+priv fn entry_from(path: str, move json: EntryJson) -> Entry fails { SnapshotFileError } {
+    let EntryJson { forge_id, url, snapshot } = json
     let SnapshotJson { comments, head, reviews, state, threads: stored, reported: recorded } = snapshot
     let threads: Vec<Thread> = []
     for thread in move stored {
-        let ThreadJson { comments, id, line, path, reply_to, resolved, resolved_by, url } = thread
+        let ThreadJson { comments, id, line, path: file, reply_to, resolved, resolved_by, url } = thread
         let position: Option<Position> = .None
-        if path is .Some(named) {
+        if file is .Some(named) {
             position = .Some(Position { line, path: named.clone() })
         }
         threads.push(Thread { comments, id, position, reply_to, resolved, resolved_by, url })
     }
     let ReportedJson { absence, colour, merge, merge_head, red_unfinished } = recorded
     let reported = Reported {
-        absence: if absence is .Some(stored) { .Some(absence_from(source, stored)?) } else { .None },
+        absence: if absence is .Some(stored) { .Some(absence_from(path, stored)?) } else { .None },
         colour,
         merge,
         merge_head,
         red_unfinished,
     }
     let poll = Poll { comments, head, reviews, state, threads, url: "" }
-    Entry { forge_id, url: key.clone(), snapshot: Snapshot { poll, reported } }
+    Entry { forge_id, url, snapshot: Snapshot { poll, reported } }
 }
 
 priv fn absence_from(path: str, json: std.json.Value) -> Absence fails { SnapshotFileError } {
@@ -165,32 +171,37 @@ priv fn absence_from(path: str, json: std.json.Value) -> Absence fails { Snapsho
 /// The baseline held for `target`, guarding a reused path and re-keying a rename. Forge ids are
 /// unique only within one host.
 pub fn SnapshotFile.baseline(mut f: SnapshotFile, target: Target) -> Option<Snapshot> {
-    if f.entries.find_index({ entry => entry.url == target.url }) is .Some(at) {
-        if f.entries[at].forge_id != target.forge_id {
+    if f.find(target.url) is .Some(at) {
+        if f.entries[at].entry.forge_id != target.forge_id {
             return .None
         }
-        return .Some(f.entries[at].snapshot.clone())
+        return .Some(f.entries[at].entry.snapshot.clone())
     }
     let host = url_host(target.url)
-    let moved = f.entries.find_index { entry =>
-        entry.forge_id == target.forge_id && is_on_host(entry.url, host)
+    let moved = f.entries.find_index { held =>
+        held.entry.forge_id == target.forge_id && is_on_host(held.entry.url, host)
     }
-    let .Some(at) = moved else { return .None }
-    let .Some(entry) = f.entries.try_remove(at) else { return .None }
+    let .Some(moved) = moved else { return .None }
+    let .Some(at) = f.find(f.entries[moved].entry.url) else { return .None }
+    let .Some(KeyedEntry { entry, .. }) = f.entries.try_remove(at) else { return .None }
     entry.url = target.url.clone()
     let snapshot = entry.snapshot.clone()
     f.put(entry)
     .Some(snapshot)
 }
 
+priv fn SnapshotFile.find(f: SnapshotFile, key: str) -> Option<u64> {
+    f.entries.find_index { held => held.key == key }
+}
+
 /// Records `entry` under its URL, in memory until the next save.
 pub fn SnapshotFile.put(mut f: SnapshotFile, move entry: Entry) {
-    if f.entries.find_index({ held => held.url == entry.url }) is .Some(at) {
-        f.entries[at] = entry
+    if f.find(entry.url) is .Some(at) {
+        f.entries[at].entry = entry
         return
     }
-    f.entries.push(entry)
-    f.entries.sort_by { a, b => a.url.cmp(b.url) }
+    f.entries.push(KeyedEntry { key: entry.url.clone(), entry })
+    f.entries.sort_by { a, b => a.key.cmp(b.key) }
 }
 
 /// Replaces the file atomically with the entries held, through a temp file.
@@ -200,8 +211,9 @@ pub fn SnapshotFile.save(f: SnapshotFile) needs { std.sys.Fs } fails { std.sys.I
     w.field_u64("version", VERSION)
     w.key("targets")
     w.begin_object()
-    for entry in f.entries {
-        w.key(entry.url)
+    for held in f.entries {
+        let KeyedEntry { key, entry } = held
+        w.key(key)
         w.begin_object()
         w.field_str("forge_id", entry.forge_id)
         w.field_str("url", entry.url)
@@ -299,13 +311,8 @@ pub fn forget_snapshot_file(path: str) needs { std.sys.Fs } fails { SnapshotFile
 
 priv fn remove_snapshot(path: str) needs { std.sys.Fs } fails { SnapshotFileError } {
     if read_if_present(path)? is .Some(bytes) {
-        let header = decode_strictly<AnyVersionJson>(bytes) catch {
+        let _ = decode_strictly<AnyVersionJson>(bytes) catch {
             bad => fail foreign(path, bad.format()),
-        }
-        for (_, target) in header.targets.entries() {
-            if !is_representable(target) {
-                fail foreign(path, "number out of range")
-            }
         }
     }
     try {
@@ -314,23 +321,6 @@ priv fn remove_snapshot(path: str) needs { std.sys.Fs } fails { SnapshotFileErro
     } catch {
         std.sys.IoError { kind, .. } => fail .Io(kind),
     }
-}
-
-/// Whether every number in `json` fits a double, as Rust's reader asks.
-priv fn is_representable(json: std.json.Value) -> bool {
-    match json {
-        .List { items } => are_representable(items),
-        .Number { .. } => json.as_f64().is_some(),
-        .Object { values, .. } => are_representable(values),
-        _ => true,
-    }
-}
-
-priv fn are_representable(values: buf<std.json.Value>) -> bool {
-    for i in 0..values.len() {
-        if !is_representable(values[i]) { return false }
-    }
-    true
 }
 
 priv fn is_present(path: str) -> bool needs { std.sys.Fs } fails { SnapshotFileError } {
@@ -357,27 +347,28 @@ pub fn collides(snapshot: str, out: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Whether two paths name the same file: by identity where both exist, which sees through case,
-/// links, and symlinks, and otherwise by path, read through `.`, `..`, and symlinked directories.
+/// links, and symlinks, and otherwise by the identity of their directories and by name.
 priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
     if metadata(a) is .Some(x) && metadata(b) is .Some(y) {
         return x.file_id() == y.file_id()
     }
-    let resolved_a = resolved(a)
-    a == b || resolved_a.is_some() && resolved_a == resolved(b)
+    let named_a = std.path.file_name(a) catch { NotFound { .. } => return a == b }
+    let named_b = std.path.file_name(b) catch { NotFound { .. } => return a == b }
+    a == b || named_a == named_b && are_same_directory(directory_of(a), directory_of(b))
+}
+
+priv fn are_same_directory(a: str, b: str) -> bool needs { std.sys.Fs } {
+    metadata(a) is .Some(x) && metadata(b) is .Some(y) && x.file_id() == y.file_id()
+}
+
+priv fn directory_of(path: str) -> str {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { "." } else { parent }
 }
 
 /// What `path` leads to, or `.None` where nothing can be read there.
 pub fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
-}
-
-priv fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
-    let name = std.path.file_name(path) catch { NotFound { .. } => return .None }
-    let parent = std.path.parent(path) ?? "."
-    let directory = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent }) catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    .Some(std.path.join(directory, name))
 }
 
 priv fn lock_path(path: str) -> str {

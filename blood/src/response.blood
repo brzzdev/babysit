@@ -1,5 +1,7 @@
 namespace babysit
 
+pub const RETRY_AFTER: str = "retry-after"
+
 priv struct Header {
     name: str
     value: str

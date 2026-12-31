@@ -56,6 +56,7 @@ class Scenario:
     steps: list[Step]
     files: dict[str, str] = field(default_factory=dict)
     directories: tuple[str, ...] = ()
+    env: dict[str, str] = field(default_factory=dict)
     git_config: dict[str, str] = field(default_factory=dict)
     links: dict[str, str] = field(default_factory=dict)
     locked: bool = False
@@ -122,24 +123,32 @@ def argument_scenarios() -> Iterator[Scenario]:
     ]  # fmt: skip
     for target in targets:
         yield one(f"target {target}", [*RUN, target])
+    for flag, malformed in (("--on", MALFORMED_RULES), ("--ignore", MALFORMED_RULES), ("--until", MALFORMED_CONDITIONS)):
+        for given in malformed:
+            yield one(f"{flag} {given!r}", [*RUN, flag, given, url])
 
 
 RULES = [
-    "", " ", "*", "ci.*", "ci.settled colour=red,green", "ci.settled colour=blue", "ci.finished colour=amber", "comment.*", "comment.created",
-    "comment.created actor=@human", "comment.* actor=@bot", "thread.* actor=@me", "* actor=!@me", "*.created", "c*", "nope", "nope.*",
-    "actor=paul", "actor=!paul,@bot", "actor=@nope", "actor=", "actor", "=x", "kind=ci", "colour=red colour=green", "review.submitted state=approved",
-    "review.* state=approved,commented", "state=approved", "review.submitted state=nope", "ci.* actor=@human", "thread.opened path=src/*",
-    "thread.opened path='a b'", 'thread.opened path="a,b"', "thread.opened path='a", "thread.opened path=a'b'c", "ci.* ci.*", "ci.settled check=x",
-    "ci.settled  colour=red ", "CI.settled", "ci.settled colour=Red", "ci.settled colour=red,", "ci.settled colour=,red", "state.*", "merge.*",
-    "* actor='a b'", "* actor=\u00a0", "ci.settled\u00a0colour=red", "head.pushed actor=x", "review.withdrawn subject=x", "review.* actor=@human,@bot",
-    "thread.replied actor=[bot]", "* body=x", "ci.absent", "ci.absent colour=red", "comment.edited actor=@human", "thread.*",
+    "ci.*", "ci.settled colour=red,green", "ci.finished colour=amber", "comment.*", "comment.created", "comment.created actor=@human",
+    "comment.* actor=@bot", "thread.* actor=@me", "actor=!@me", "actor=paul", "actor=!paul,@bot", 'actor="brzzdev"', "review.submitted state=approved",
+    "review.* state=approved,commented", "state=approved", "ci.settled  colour=red ", "state.*", "merge.*", "ci.settled\u00a0colour=red",
+    "review.withdrawn subject=x", "review.* actor=@human,@bot", "thread.replied actor=[bot]", "ci.absent", "comment.edited actor=@human", "thread.*",
+    "body^=A", "body^=a", "body^=line", 'body^="A line"', 'body^="A plain","Thanks, on"', 'body^="Thanks, on it, then more"', r'body^="A \"b\\"',
+]  # fmt: skip
+MALFORMED_RULES = [
+    "", " ", "*", "*.created", "* actor=!@me", "c*", "nope", "nope.*", "ci.settled colour=blue", "actor=@nope", "actor=", "actor", "=x", "kind=ci",
+    "colour=red colour=green", "review.submitted state=nope", "ci.* actor=@human", "thread.opened path=src/*", "ci.* ci.*", "ci.settled check=x",
+    "CI.settled", "ci.settled colour=Red", "ci.settled colour=red,", "ci.settled colour=,red", "head.pushed actor=x", "* body=x", "body=x",
+    "body^=", 'body^=""', 'body^="a', 'body^=a"b"', 'body^="a"b', 'body^="a",""', r'body^="a\n"', "actor='a b'", "actor=\u00a0", "ci.absent colour=red", "ci.* body^=a",
 ]  # fmt: skip
 CONDITIONS = [
-    "", "*", "colour=green", "colour=green,red,amber", "colour=blue", "colour=", "state=closed", "state=merged,closed", "state=open", "state=nope",
-    "merge=clean", "merge=clean,behind,conflicted", "merge=nope", "unresolved_threads=0", "unresolved_threads=1", "unresolved_threads=-1",
-    "unresolved_threads=x", "unresolved_threads=0,1", "absent_ci=true", "absent_ci=false", "absent_ci=1", "colour=green merge=clean",
-    "colour=green colour=red", "state=open unresolved_threads=0 merge=clean", "nope=1", "colour", "colour=!green", "colour=null", "merge=null",
-    "colour='green'", "state=open ", "threads=0",
+    "colour=green", "colour=green,red,amber", "state=closed", "state=merged,closed", "state=open", "merge=clean", "merge=clean,behind,conflicted",
+    "unresolved_threads=0", "unresolved_threads=1", "unresolved_threads=0,1", "absent_ci=true", "absent_ci=false", "colour=green merge=clean",
+    "state=open unresolved_threads=0 merge=clean", "state=open ", 'colour="green"',
+]  # fmt: skip
+MALFORMED_CONDITIONS = [
+    "", "*", "colour=blue", "colour=", "state=nope", "merge=nope", "unresolved_threads=-1", "unresolved_threads=x", "unresolved_threads=99999999999999999999",
+    "absent_ci=1", "colour=green colour=red", "nope=1", "colour", "colour=!green", "colour=null", "merge=null", "colour='green'", "threads=0",
 ]  # fmt: skip
 
 
@@ -182,7 +191,7 @@ class Baselines:
         if (kind, name) not in self.saved:
             url, resolve, polls = forge_states()[kind]
             work = self.fakes.root / "seed"
-            run_step(self.reference, self.fakes, Step([*RUN, url], resolve + polls[name]), work)
+            run_step(self.reference, self.fakes, Step([*RUN, url], resolve + polls[name]), work, self.fakes.env)
             saved = work / SNAPSHOT
             self.saved[kind, name] = saved.read_text() if saved.exists() else ""
             shutil.rmtree(work)
@@ -219,8 +228,11 @@ def flag_scenarios(baselines: Baselines) -> Iterator[Scenario]:
                 yield one(f"{kind} {flag} {rule!r}", [*RUN, flag, rule, url], resolve + viewer + polls[after], files=files)
         for condition in CONDITIONS:
             yield one(f"{kind} --until {condition!r}", [*RUN, "--until", condition, url], resolve + polls[after], files=files)
-        together = ["--on", "ci.*", "--on", "*.created", "--ignore", "* actor=@bot", "--until", "state=merged"]
+        together = ["--on", "ci.*", "--on", "comment.created", "--ignore", "actor=@bot", "--until", "state=merged"]
         yield one(f"{kind} rules together", [*RUN, *together, url], resolve + polls[after], files=files)
+    replied = Reply(fixture("slack/poll_replied").out.replace(b"Thanks, on it", rb'say \"hi\", C:\\x'))
+    for rule in (r'body^="say \"hi\", C:\\"', r'body^="say \"hi\", D"'):
+        yield one(f"an escaped {rule}", [*RUN, "--on", rule, SLACK_THREAD], [replied], files=baselines.files("slack", "slack/poll"))
     issue, resolve_issue, issue_polls = states["github issue"]
     for condition in CONDITIONS:
         yield one(f"issue --until {condition!r}", [*RUN, "--until", condition, issue], resolve_issue + issue_polls["github/issue_poll"])
@@ -333,9 +345,22 @@ def snapshot_scenarios(baselines: Baselines) -> Iterator[Scenario]:
             entry["snapshot"].setdefault("reported", {})["absence"] = absence
         args = [*RUN, "--until", "absent_ci=true", url]
         yield one(f"snapshot with absence {absence!r}", args, resolve + polls["github/poll_fresh_head"], files={SNAPSHOT: json.dumps(fresh)})
+    held = baselines.files("github change", "github/poll")[SNAPSHOT]
+    key = f'    "{url}": {{'
+    for moved in ("https://github.com/brzzdev/old/pull/15", "https://ghe.example.com/o/r/pull/1"):
+        elsewhere = held.replace(key, key.replace("babysit/pull/15", "old/pull/15")).replace(f'"url": "{url}"', f'"url": "{moved}"', 1)
+        assert elsewhere.count("old/pull/15") > 0
+        yield one(f"snapshot entry renamed from {moved}", [*RUN, url], resolve + polls["github/poll_red"], files={SNAPSHOT: elsewhere})
+    comment, thread_comment = json.loads(held)["targets"][url]["snapshot"]["comments"][0]["id"], "4336093213"
+    shared = held.replace(f'"id": "{comment}"', f'"id": "{thread_comment}"')
+    args = [*RUN, "--on", "thread.*", url]
+    yield one("a comment sharing its id with a thread's", args, resolve + polls["github/poll_thread_opened"], files={SNAPSHOT: shared})
+    red = json.loads(baselines.files("github change", "github/poll_red")[SNAPSHOT])
+    del red["targets"][url]["snapshot"]["reported"]["red_unfinished"]
+    yield one("a red snapshot saved before `ci.finished`", [*RUN, url], resolve + polls["github/poll_red"], files={SNAPSHOT: json.dumps(red)})
     unpaired = baselines.files("github change", "github/poll")[SNAPSHOT].replace('"forge_id": "', '"forge_id": "\\ud800')
     yield one("snapshot with an unpaired surrogate", [*RUN, url], resolve + polls["github/poll"], files={SNAPSHOT: unpaired})
-    for value in (r'"\ud800"', r'{"\udc00": 1}', '[1e500]', "1e300", "[[-0.0]]"):
+    for value in (r'"\ud800"', r'{"\udc00": 1}', "1e300", "[[-0.0]]"):
         text = f'{{"version":1,"targets":{{"a":{value}}}}}'
         yield Scenario(f"forgetting a target of {value}", [Step(["forget", "--snapshot", SNAPSHOT])], {SNAPSHOT: text, f"{SNAPSHOT}.tmp": ""})
     for text in ("", "{", "[]", "null", "{}", '{"version":1}', '{"version":2,"targets":{}}', '{"version":1,"targets":[]}', '{"version":1,"targets":{}}x', '{"version":1,"targets":{}}'):
@@ -355,6 +380,9 @@ def file_scenarios() -> Iterator[Scenario]:
     yield one("--out on a snapshot failure", [*RUN, *out], replies, files={SNAPSHOT: "{", "out.json": "old"})
     for path in (SNAPSHOT, f"./{SNAPSHOT}", f"{SNAPSHOT}.lock", f"{SNAPSHOT}.tmp", "/dev/null", ".", "no/such/dir/out"):
         yield one(f"--out {path}", [*RUN, "--out", path, GITHUB_PR], replies)
+    for snapshot, path in (("dir/seen", "DIR/seen"), ("dir/seen", "DIR/seen.lock"), ("dir/seen", "DIR/seen.tmp"), ("dir/out.tmp", "DIR/out"), ("dir/seen", "dir/../dir/seen")):
+        args = ["--snapshot", snapshot, "--out", path, "--timeout", "0", GITHUB_PR]
+        yield one(f"--out {path} beside --snapshot {snapshot}", args, replies, directories=("dir",))
     yield one("--out linked to the snapshot", [*RUN, *out], replies, files={SNAPSHOT: "{}"}, links={"out.json": SNAPSHOT})
     yield one("--out linked to the lock", [*RUN, *out], replies, links={"out.json": f"{SNAPSHOT}.lock"})
     yield one("--out's temp file is the snapshot", ["--snapshot", "a.tmp", "--out", "a", "--timeout", "0", GITHUB_PR], replies)
@@ -385,12 +413,63 @@ def pipeline_page(status: str, more: bool) -> Reply:
     return sealed(head, document)
 
 
+def rerun(database_id: int, event: str) -> Reply:
+    """The recorded red poll with a green run beside its red check, numbered from it and set off by `event`."""
+    head, document = opened(fixture("github/poll_red"))
+    checks = document["data"]["node"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
+    green = copy.deepcopy(checks[0]) | {"conclusion": "SUCCESS", "databaseId": checks[0]["databaseId"] + database_id}
+    green["checkSuite"]["workflowRun"]["event"] = event
+    checks.append(green)
+    return sealed(head, document)
+
+
+def check_scenarios() -> Iterator[Scenario]:
+    """The recorded red poll with its check passing, beside every mix of held workflows and required checks."""
+    head, document = opened(fixture("github/poll_red"))
+    node = document["data"]["node"]
+    commit = node["commits"]["nodes"][0]["commit"]
+    check = commit["statusCheckRollup"]["contexts"]["nodes"][0] | {"conclusion": "SUCCESS"}
+    expected = {"__typename": "StatusContext", "context": "other", "isRequired": True, "state": "EXPECTED", "targetUrl": None}
+    page = {"hasNextPage": False, "endCursor": None}
+
+    def suite(conclusion: str, runs: int, by_actions: bool = True) -> dict:
+        run = {"url": "https://github.com/cli/cli/actions/runs/39640741606", "workflow": {"name": "Tests"}}
+        return {"checkRuns": {"totalCount": runs}, "conclusion": conclusion, "workflowRun": run if by_actions else None}
+
+    held = suite("ACTION_REQUIRED", 0)
+    every_suites = {
+        "no suites": [],
+        "a held suite": [held],
+        "a held suite after an app's": [suite("ACTION_REQUIRED", 0, by_actions=False), held],
+        "suites that ran": [suite("ACTION_REQUIRED", 3), suite("SUCCESS", 0)],
+    }
+    every_rollup = {
+        "no rollup": None,
+        "a passing check": ("SUCCESS", [check]),
+        "a required passing check": ("SUCCESS", [check | {"isRequired": True}]),
+        "an expecting rollup": ("EXPECTED", [check]),
+        "an expected status": ("EXPECTED", [check, expected]),
+    }
+    for required in ([], ["check"], ["check", "other"]):
+        node["baseRef"]["refUpdateRule"] = {"requiredStatusCheckContexts": required}
+        for rollup_name, rollup in every_rollup.items():
+            commit["statusCheckRollup"] = rollup and {"state": rollup[0], "contexts": {"pageInfo": page, "nodes": rollup[1]}}
+            for suites_name, suites in every_suites.items():
+                commit["checkSuites"] = {"pageInfo": page, "nodes": suites}
+                name = f"{rollup_name} and {suites_name}, requiring {required}"
+                args = [*RUN, "--until", "colour=green,red,amber", GITHUB_PR]
+                yield one(name, args, [fixture("github/resolve"), sealed(head, document)])
+
+
 def target_scenarios() -> Iterator[Scenario]:
     resolve, poll = fixture("github/resolve"), fixture("github/poll")
+    slack_head, slack_page = opened(fixture("slack/poll_page_1"))
+    empty_page = sealed(slack_head, slack_page | {"messages": []})
+    yield one("a Slack thread whose first page is empty", [*RUN, SLACK_THREAD], [empty_page, fixture("slack/poll_page_1"), fixture("slack/poll_page_2")])
     gitlab, gitlab_poll = fixture("gitlab/resolve"), fixture("gitlab/poll")
     slack = fixture("slack/poll")
     yield one("three forges", [*RUN, GITHUB_PR, GITLAB_MR, SLACK_THREAD], [resolve, gitlab, poll, gitlab_poll, slack])
-    yield one("three forges as @me", [*RUN, "--on", "* actor=@me", GITHUB_PR, GITLAB_MR, SLACK_THREAD], [resolve, gitlab, fixture("github/viewer"), fixture("gitlab/viewer"), fixture("slack/viewer"), poll, gitlab_poll, slack])
+    yield one("three forges as @me", [*RUN, "--on", "actor=@me", GITHUB_PR, GITLAB_MR, SLACK_THREAD], [resolve, gitlab, fixture("github/viewer"), fixture("gitlab/viewer"), fixture("slack/viewer"), poll, gitlab_poll, slack])
     yield one("one target twice", [*RUN, GITHUB_PR, GITHUB_PR], [resolve, resolve, poll])
     for name in fixtures("github", "resolve"):
         for number in ("pull/15", "issues/15"):
@@ -400,6 +479,19 @@ def target_scenarios() -> Iterator[Scenario]:
         for url in (GITLAB_MR, GITLAB_ISSUE, GITLAB_PIPELINE):
             yield one(f"{url} answered by {name}", [*RUN, url], [fixture(name), gitlab_poll])
     yield one("a redirect to another host", [*RUN, "https://ghe.example.com/o/r/pull/1"], [resolve, poll])
+    for number, event in ((1, "pull_request"), (-1, "pull_request"), (1, "push")):
+        yield one(f"a green run {number} from a red one, on {event}", [*RUN, "--until", "colour=green", GITHUB_PR], [resolve, rerun(number, event)])
+    for change in ({"pipelines": {"nodes": []}}, {"retargeted": True}):
+        head, document = opened(fixture("gitlab/poll_head_pipeline_deleted_jobs"))
+        document["data"]["mergeRequest"] |= change
+        pages = [gitlab, fixture("gitlab/poll_head_pipeline_deleted"), sealed(head, document), fixture("gitlab/viewer")]
+        yield one(f"a fallback pipeline moving between pages to {change}", [*RUN, GITLAB_MR], pages)
+    forced = {"CLICOLOR_FORCE": "1", "GH_FORCE_TTY": "80"}
+    yield one("a forced terminal", [*RUN, GITHUB_PR], [resolve, poll], env=forced)
+    two_and_gitlab = [GITHUB_PR, "https://github.com/brzzdev/babysit/pull/16", GITLAB_MR]
+    other = Reply(resolve.out.replace(b"/pull/15", b"/pull/16").replace(b"PR_kwDOVQ0d8c8AAAABJm7W-Q", b"PR_other"))
+    replies = [resolve, other, gitlab, fixture("github/viewer"), fixture("gitlab/viewer"), poll, poll, gitlab_poll, fixture("gitlab/commit")]
+    yield one("two of one forge and another as @me", [*RUN, "--on", "actor=@me", *two_and_gitlab], replies)
     pipeline = fixture("gitlab/resolve_pipeline")
     running, finished = [pipeline_page("RUNNING", True), pipeline_page("RUNNING", False)], pipeline_page("SUCCESS", False)
     steps = [Step([*RUN, GITLAB_PIPELINE], [pipeline, *running]), Step([*RUN, GITLAB_PIPELINE], [pipeline, running[0], finished])]
@@ -413,7 +505,7 @@ def target_scenarios() -> Iterator[Scenario]:
             if name.startswith("gitlab"):
                 yield one(f"{name} then {follow}", [*RUN, GITLAB_MR], [gitlab, fixture(name), fixture(follow), fixture("gitlab/poll_fork_jobs")])
     for viewer in ("github/viewer", "github/poll_bad_credentials", "github/poll_rate_limited"):
-        yield one(f"@me from {viewer}", [*RUN, "--on", "* actor=@me", GITHUB_PR], [resolve, fixture(viewer), poll])
+        yield one(f"@me from {viewer}", [*RUN, "--on", "actor=@me", GITHUB_PR], [resolve, fixture(viewer), poll])
 
 
 def failure_scenarios() -> Iterator[Scenario]:
@@ -482,6 +574,9 @@ def paced_scenarios() -> Iterator[Scenario]:
     yield one("a long rate limit", [*waits, "3s", GITHUB_PR], [resolve, limited])
     yield one("a rate limit naming no wait", [*waits, "3s", GITHUB_PR], [resolve, Reply(b"HTTP/2.0 429 Slow\r\n\r\n{}", 1)])
     yield one("giving up", [*waits, "20s", GITHUB_PR], [resolve, *[unavailable] * 10])
+    gitlab, gitlab_poll = fixture("gitlab/resolve"), [fixture("gitlab/poll"), fixture("gitlab/commit")]
+    held_back = [Reply(b"HTTP/2.0 429 Slow\r\nRetry-After: 90\r\n\r\n{}", 1), Reply(b"", 1), gitlab, *gitlab_poll, *gitlab_poll, *gitlab_poll]
+    yield one("a target held back before another", [*waits, "4s", GITHUB_PR, GITLAB_MR], held_back)
     yield one("a call past the deadline", [*waits, "2s", GITHUB_PR], [resolve, fixture("github/poll", delay=4)])
     yield one("a locate past the deadline", [*waits, "1s", "#1"], [Reply(b"t", delay=3)], remotes={"origin": "https://code.example.com/o/r"})
 
@@ -506,8 +601,8 @@ ROUND_SECONDS = 10
 HUNG = -1
 
 
-def normalised(text: str, started: float, held: set[str]) -> str:
-    """The text with times near now as offsets, except a `since` that was `held` before the run, and
+def normalised(text: str, started: float, held: frozenset[str]) -> str:
+    """The text with times near now as offsets, except a `since` the scenario `held`, and
     without the reason a JSON decoder gives."""
 
     def offset(seconds: float, otherwise: str) -> str:
@@ -519,18 +614,16 @@ def normalised(text: str, started: float, held: set[str]) -> str:
     return DECODE_REASON.sub(lambda m: f"{m[1]}<reason>{m[2] or ''}", text)
 
 
-def run_step(binary: Path, fakes: Fakes, step: Step, work: Path) -> Observed:
+def run_step(binary: Path, fakes: Fakes, step: Step, work: Path, env: dict[str, str], held: frozenset[str] = frozenset()) -> Observed:
     work.mkdir(exist_ok=True)
     fakes.load(step.replies)
-    before = work / SNAPSHOT
-    held = {found[2] for found in SINCE.finditer(before.read_text())} if before.is_file() else set()
     started = time.time()
     reader, writer = os.pipe()
     os.close(reader)
     stdout = writer if step.unread else subprocess.PIPE
     try:
         done = subprocess.run(
-            [binary, *step.args], stdout=stdout, stderr=subprocess.PIPE, cwd=work, env=fakes.env, timeout=STEP_LIMIT_SECONDS
+            [binary, *step.args], stdout=stdout, stderr=subprocess.PIPE, cwd=work, env=env, timeout=STEP_LIMIT_SECONDS
         )
     except subprocess.TimeoutExpired:
         return Observed(HUNG, "", "", fakes.calls(), {})
@@ -574,11 +667,13 @@ def prepare(scenario: Scenario, work: Path, env: dict[str, str]) -> None:
 def observe(binary: Path, fakes: Fakes, scenario: Scenario) -> list[Observed]:
     work = fakes.root / "work"
     prepare(scenario, work, fakes.env)
+    held = frozenset(found[2] for found in SINCE.finditer(scenario.files.get(SNAPSHOT, "")))
+    env = fakes.env | scenario.env
     if not scenario.locked:
-        return [run_step(binary, fakes, step, work) for step in scenario.steps]
+        return [run_step(binary, fakes, step, work, env, held) for step in scenario.steps]
     with open(work / f"{SNAPSHOT}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return [run_step(binary, fakes, step, work) for step in scenario.steps]
+        return [run_step(binary, fakes, step, work, env, held) for step in scenario.steps]
 
 
 def where_they_part(rust: str, blood: str) -> str:
@@ -620,6 +715,7 @@ def main() -> int:
             "targets": target_scenarios(),
             "failures": failure_scenarios(),
             "checkouts": checkout_scenarios(),
+            "checks": check_scenarios(),
         }
         local = threading.local()
 

@@ -4,6 +4,9 @@
 #include <string.h>
 #include <unistd.h>
 
+/* Logged where set, since babysit keeps them from the CLIs. */
+static const char *const FORCING[] = {"CLICOLOR_FORCE", "GH_FORCE_TTY"};
+
 enum { MISSING_REPLY = 99, UNAVAILABLE = 98, PATH_SIZE = 4096 };
 
 static int copy(const char *path, FILE *to) {
@@ -43,6 +46,8 @@ int main(int argc, char **argv) {
     const char *name = strrchr(argv[0], '/');
     fputs(name ? name + 1 : argv[0], calls);
     for (int i = 1; i < argc; i++) fprintf(calls, "\x1f%s", argv[i]);
+    for (size_t i = 0; i < sizeof FORCING / sizeof *FORCING; i++)
+        if (getenv(FORCING[i])) fprintf(calls, "\x1f%s is set", FORCING[i]);
     fputs("\x1e\n", calls);
     fclose(calls);
 
