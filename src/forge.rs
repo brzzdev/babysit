@@ -160,6 +160,11 @@ impl Failure {
 }
 
 impl Hints {
+    /// The wait asked for before the next call, zero if none was.
+    pub fn asked(self) -> Duration {
+        self.poll_interval.max(self.retry_after).unwrap_or_default()
+    }
+
     /// The stricter of the two for each hint, across the calls of one poll.
     pub fn merge(self, other: Self) -> Self {
         Self {
